@@ -1,0 +1,105 @@
+agents:
+  planning:
+    role: planning_agent
+    description: "接收原始需求，拆解阶段子任务，输出执行DAG"
+    model_provider: null  # null = 使用全局默认
+    temperature: 0.2
+    max_tokens: 4096
+    context_permissions:
+      layer_instant: read_write
+      layer_short: read_write
+      layer_long: read
+      layer_global: read
+    tool_whitelist:
+      - file.read
+      - sql.query
+
+  code_dev:
+    role: code_dev_agent
+    description: "结合RAG+分层上下文生成业务代码，携带溯源标记"
+    model_provider: null
+    temperature: 0.2
+    max_tokens: 4096
+    context_permissions:
+      layer_instant: read_write
+      layer_short: read_write
+      layer_long: read
+      layer_global: read
+    tool_whitelist:
+      - sandbox.execute
+      - file.read
+      - file.write
+
+  unit_test:
+    role: unit_test_agent
+    description: "自动生成pytest用例，调用Harness沙箱执行"
+    model_provider: null
+    temperature: 0.2
+    max_tokens: 4096
+    context_permissions:
+      layer_instant: write
+      layer_short: read
+      layer_long: read
+      layer_global: read
+    tool_whitelist:
+      - sandbox.execute
+      - file.read
+
+  static_scan:
+    role: static_scan_agent
+    description: "调用Ruff等工具识别规范与安全风险"
+    model_provider: null
+    temperature: 0.0
+    max_tokens: 2048
+    context_permissions:
+      layer_instant: write
+      layer_short: read
+      layer_long: read
+      layer_global: read
+    tool_whitelist:
+      - ruff.scan
+      - file.read
+
+  code_review:
+    role: code_review_agent
+    description: "从可读性、性能、规范、可维护性多维度评审"
+    model_provider: null
+    temperature: 0.2
+    max_tokens: 4096
+    context_permissions:
+      layer_instant: write
+      layer_short: read
+      layer_long: read
+      layer_global: read
+    tool_whitelist:
+      - file.read
+
+  doc_gen:
+    role: doc_gen_agent
+    description: "整合代码、注释、评审记录生成Markdown接口文档"
+    model_provider: null
+    temperature: 0.2
+    max_tokens: 4096
+    context_permissions:
+      layer_instant: write
+      layer_short: read
+      layer_long: read
+      layer_global: read
+    tool_whitelist:
+      - file.read
+      - file.write
+
+  arbitration:
+    role: arbitration_agent
+    description: "识别四类冲突，置信度加权×信任衰减，分级自动修复/触发HITL"
+    model_provider: null
+    temperature: 0.1
+    max_tokens: 4096
+    context_permissions:
+      layer_instant: read_write
+      layer_short: read_write
+      layer_long: read
+      layer_global: read
+    tool_whitelist:
+      - sandbox.execute
+      - file.read

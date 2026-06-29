@@ -1,0 +1,62 @@
+tools:
+  sandbox.execute:
+    type: code_execution
+    description: "在Docker容器内运行Python代码"
+    timeout: 60
+    memory_limit_mb: 512
+    cpu_limit: 1.0
+    network_mode: none
+    allowed_modules: []  # 空=AST白名单检查
+    blocked_modules:
+      - os.system
+      - subprocess
+      - socket
+      - shutil
+
+  file.read:
+    type: file_operation
+    description: "读取工作区文件"
+    allowed_paths:
+      - workspace/
+    blocked_patterns:
+      - "../"
+      - "/etc/"
+      - "/proc/"
+
+  file.write:
+    type: file_operation
+    description: "写入生成代码到工作区"
+    allowed_paths:
+      - workspace/
+    blocked_patterns:
+      - "../"
+
+  ruff.scan:
+    type: static_analysis
+    description: "Ruff代码规范检查"
+    read_only: true
+    rules:
+      - E
+      - F
+      - I
+      - N
+      - W
+      - UP
+      - B
+      - C4
+      - SIM
+
+  sql.query:
+    type: database
+    description: "只读SQL查询"
+    read_only: true
+    blocked_keywords:
+      - DELETE
+      - UPDATE
+      - ALTER
+      - DROP
+      - INSERT
+      - CREATE
+      - TRUNCATE
+      - GRANT
+      - REVOKE
