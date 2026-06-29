@@ -6,46 +6,48 @@
 
 ```
                        Streamlit 前端工作台 (:8501)
-                                │
-                                ▼
-                     FastAPI 统一网关 (:8000)
-                                │
-        ┌───────────────────────┼───────────────────────┐
-        ▼                       ▼                       ▼
-   ┌──────────┐          ┌──────────┐            ┌──────────┐
-   │ Context  │          │ LangGraph│            │  Harness │
-   │ 四层上下文│◄────────►│ 编排引擎  │◄──────────►│ 沙箱/熔断 │
-   └──────────┘          └──────────┘            └──────────┘
-                                │
-        ┌───────────────────────┼───────────────────────┐
-        ▼           ▼           ▼           ▼           ▼
-   Planning    CodeDev    UnitTest   StaticScan  CodeReview
-        │           │           │       ‖(并行)   │
-        └───────────┴─────┬─────┴────────┬────────┘
-                          ▼               │
-                     Arbitration ◄────────┘
-                          │
-                          ▼
-                     Correction ◄── 人工修正介入
-                     /        \
-                confirmed    not confirmed
-                    │            │
-                    ▼            ▼
-            DocPackage    重新测试(→UnitTest)
-                    │
-                    ▼
-              .zip 版本化交付
-```
+                            │  WebSocket 实时推送
+                            ▼
+                  FastAPI 统一网关 (:8000)
+                            │
+        ┌───────────────────┼───────────────────┐
+        ▼                   ▼                   ▼
+   ┌──────────┐      ┌──────────┐        ┌──────────┐
+   │ Context  │      │ LangGraph│        │  Harness │
+   │ 四层上下文│◄────►│ 编排引擎  │◄──────►│ 沙箱/熔断 │
+   └──────────┘      └──────────┘        └──────────┘
+                            │
+        ┌───────────────────┼───────────────────┐
+        ▼           ▼       ▼       ▼           ▼
+   Planning    CodeDev   UnitTest  StaticScan  CodeReview
+        │           │       │       ‖(并行)    │
+        └───────────┴───┬───┴────────┬─────────┘
+                        ▼            │
+                   Arbitration ◄─────┘
+                        │
+                        ▼
+                   Correction ◄── 人工修正介入
+                   /    |    \
+          confirmed  test_only  doc_only/config
+              │         │            │
+              ▼         ▼            ▼
+         DocPackage  UnitTest    DocPackage
+              │         │            │
+              ▼         └────┬───────┘
+        .zip 版本化交付  →  Arbitration → ...
 
 **7 节点流水线**：`规划 → 编码 → 单测 → 扫描‖评审(并行) → 仲裁 → 修正(人工) → 交付`
 
 **核心特性**：
+- **WebSocket 实时推送**：节点完成即时推送前端，轮询自动降级
 - 置信度加权 × 动态信任衰减 × 四维冲突检测 → 统一人工修正节点
+- **4 种修正路由**：全量重跑 / 仅重新测试 / 仅更新文档 / 仅配置变更
 - 单元测试**实际执行**（pytest 沙箱），非仅 AST 语法门
 - 静态扫描 & 代码评审**并行执行**，减少 wall-time ~25%
 - LLM 瞬时错误**自动重试**（429/503/timeout，指数退避 3 次）
-- 修正指令**结构化解析**（6 种 FixType × 定向路由 × 修正历史追踪）
+- 修正指令**结构化解析**（6 种 FixType × 4 种 FixScope × 修正历史追踪）
 - 版本化交付（`_v{N}.zip`，含 CHANGELOG、质量评分、Dockerfile）
+- **CI/CD 自动化**：GitHub Actions（ruff + pytest + pip-audit）
 
 ## 快速开始
 
@@ -103,7 +105,8 @@ curl -X POST "http://localhost:8000/api/agent/run/demo3?requirement=数据导出
 | 数据库 | PostgreSQL 16 + pgvector |
 | 静态分析 | Ruff 0.5+ |
 | 部署 | Docker Compose |
-| 测试 | pytest 8.0+ + pytest-asyncio |
+| CI/CD | GitHub Actions（ruff + pytest + pip-audit） |
+| 测试 | pytest 9.0+ + pytest-asyncio（272 tests） |
 
 ## 配置
 
@@ -114,6 +117,7 @@ curl -X POST "http://localhost:8000/api/agent/run/demo3?requirement=数据导出
 | `OPENAI_API_KEY` | OpenAI API 密钥 | — |
 | `DEEPSEEK_API_KEY` | DeepSeek API 密钥 | — |
 | `OLLAMA_BASE_URL` | 本地 Ollama 地址 | `http://ollama:11434/v1` |
+| `BACKEND_URL` | 后端 API 地址（前端用） | `http://localhost:8000` |
 | `DATABASE_URL` | PostgreSQL 连接串 | `postgresql+asyncpg://...` |
 | `LOG_LEVEL` | 日志级别 | `INFO` |
 
@@ -129,30 +133,35 @@ curl -X POST "http://localhost:8000/api/agent/run/demo3?requirement=数据导出
 | `GET` | `/api/agent/trust-scores` | Agent 信任分数 |
 | `GET` | `/api/agent/package/{task_id}/versions` | 查询版本化交付物列表 |
 | `GET` | `/api/agent/download/{task_id}` | 下载交付物 ZIP（支持 `?version=N`） |
+| `WS` | `/api/agent/ws/{task_id}` | WebSocket 实时事件流 |
 | `GET` | `/docs` | OpenAPI 交互文档 |
 
 ## 项目结构
 
 ```
 codeagentflow/
+├── .github/workflows/    # CI/CD 流水线（ruff + pytest + pip-audit）
 ├── app/
-│   ├── api/              # FastAPI 路由层
-│   ├── core/             # 配置、中间件、依赖注入
-│   ├── orchestration/    # LangGraph 编排引擎 (7 节点 + 修正路由)
+│   ├── api/              # FastAPI 路由层（含 WebSocket endpoint）
+│   ├── core/             # 配置、中间件、依赖注入、EventBus
+│   ├── orchestration/    # LangGraph 编排引擎（7 节点 + 4 路由）
+│   ├── agents/           # Agent 实现（7 种 System Prompt + Arbitration）
 │   ├── llm/              # LLM 管理器（6 厂商 × 21 模型）
-│   ├── context/          # 四层上下文管理
+│   ├── context/          # 四层上下文管理（压缩/注入/权限）
 │   ├── harness/          # 沙箱、熔断、工具白名单
-│   ├── mcp/              # MCP 消息总线
+│   ├── mcp/              # MCP 消息总线 + 工具注册
 │   ├── rag/              # RAG 分块/索引/检索
 │   └── observability/    # 全链路日志/追踪
 ├── frontend/
-│   └── app.py            # Streamlit 工作台（并行 DAG 可视化）
+│   └── app.py            # Streamlit 工作台（WebSocket 混合模式 + 并行 DAG）
 ├── tests/
 │   ├── unit/             # 单元测试（254 tests）
 │   ├── integration/      # 集成测试（18 tests）
 │   └── fakes/            # Mock LLM 基础设施
-├── docker/               # Dockerfile + Compose
-└── config/               # Agent/Tools YAML 配置
+├── docker/               # Dockerfile × 2 + Compose
+├── config/               # Agent/Tools/LLM YAML 配置
+├── requirements.txt      # 开发依赖（>= 范围）
+└── requirements-lock.txt # 精确版本锁定（可重现构建）
 ```
 
 ## 测试
