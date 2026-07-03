@@ -1,3 +1,9 @@
+from app.agents.arbitration import (
+    ArbitrationAgent,
+    Conflict,
+    ConflictReport,
+    TrustScore,
+)
 from app.agents.base import (
     AgentBase,
     AgentOutput,
@@ -8,13 +14,6 @@ from app.agents.base import (
     StaticScanAgent,
     UnitTestAgent,
     create_agent,
-)
-
-from app.agents.arbitration import (
-    ArbitrationAgent,
-    Conflict,
-    ConflictReport,
-    TrustScore,
 )
 
 __all__ = [

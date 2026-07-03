@@ -5,17 +5,27 @@ import logging
 import os
 import time
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import FileResponse
 
 from app.core.deps import (
-    get_agent_registry,
-    get_context_manager,
-    get_llm_manager,
-    get_observation_logger,
     get_orchestrator,
 )
 from app.core.event_bus import event_bus
+from app.correction.planner import (
+    CorrectionResumeRequest,
+    build_correction_plan,
+    make_resume_request,
+)
 from app.llm.manager import PROVIDER_REGISTRY
 from app.orchestration.graph import AgentOrchestrator
 from app.orchestration.state import CorrectionRecord
@@ -25,6 +35,30 @@ router = APIRouter(prefix="/agent", tags=["Agent"])
 
 # Track in-flight background pipeline runs
 _bg_tasks: dict[str, asyncio.Task] = {}
+
+
+def _state_summary(state) -> dict:
+    """Small payload for fast frontend polling."""
+    return {
+        "task_id": state.task_id,
+        "requirement": state.requirement,
+        "current_stage": state.current_stage,
+        "completed": state.completed,
+        "correction_active": state.correction_active,
+        "hitl_active": state.hitl_active,
+        "fix_count": state.fix_count,
+        "agent_confidences": state.agent_confidences,
+        "arbitration_report": state.arbitration_report,
+        "correction_history": [r.model_dump() if isinstance(r, CorrectionRecord) else r for r in state.correction_history],
+        "node_timings": state.node_timings,
+        "token_usage": state.token_usage,
+        "test_results": state.test_results,
+        "delivery_self_check": state.delivery_self_check,
+        "error": state.error,
+        "error_info": state.error_info,
+        "package_zip_path": state.package_zip_path,
+        "package_version": state.package_version,
+    }
 
 
 @router.get("/models")
@@ -44,11 +78,17 @@ async def list_models():
 def _inject_mock_responses(mock_mode: str) -> list:
     """Build a pre-scripted response queue for demo mode."""
     from tests.fakes.agent_responses import (
-        planning_pass, code_dev_pass_t1, code_dev_pass_t2,
-        code_dev_pass_t3, code_dev_pass_t4,
-        unit_test_pass, static_scan_clean, static_scan_vulns,
-        code_review_pass, code_review_must_fix,
-        unit_test_low_coverage, doc_gen_pass,
+        code_dev_pass_t1,
+        code_dev_pass_t2,
+        code_dev_pass_t3,
+        code_dev_pass_t4,
+        code_review_must_fix,
+        code_review_pass,
+        planning_pass,
+        static_scan_clean,
+        static_scan_vulns,
+        unit_test_low_coverage,
+        unit_test_pass,
     )
 
     cd = [code_dev_pass_t1, code_dev_pass_t2, code_dev_pass_t3, code_dev_pass_t4]
@@ -146,14 +186,24 @@ async def run_pipeline(
 @router.post("/resume/{task_id}")
 async def resume_pipeline(
     task_id: str,
+    payload: CorrectionResumeRequest | None = Body(default=None),
     correction_input: str = Query("", description="Human correction notes / fix direction"),
     confirmed: bool = Query(False, description="True when human confirms pass, False when providing corrections"),
+    fix_type: str = Query("", description="security | coverage | logic | style | performance | general"),
     fix_scope: str = Query("full", description="full | test_only | doc_only | config"),
     hitl_input: str = Query("", description="Legacy HITL input, kept for backward compat"),
     orchestrator: AgentOrchestrator = Depends(get_orchestrator),
 ):
     """Resume a correction-paused pipeline with human input."""
     try:
+        request = make_resume_request(
+            payload,
+            correction_input=correction_input,
+            confirmed=confirmed,
+            fix_type=fix_type,
+            fix_scope=fix_scope,
+            hitl_input=hitl_input,
+        )
         snapshot = orchestrator.get_state(task_id)
         if snapshot is None:
             raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
@@ -162,34 +212,54 @@ async def resume_pipeline(
                 raise HTTPException(status_code=409, detail=f"Task {task_id} already completed (status: {snapshot.current_stage})")
             raise HTTPException(status_code=409, detail=f"Task {task_id} is not awaiting correction (current: {snapshot.current_stage})")
 
-        # Resolve correction input (new field takes priority, fall back to legacy hitl_input)
-        resolved_input = correction_input or hitl_input
+        plan = build_correction_plan(snapshot, request)
+        resolved_input = request.correction_input
 
         # If this was a mock run, restock the mock provider for the resume leg
         if snapshot.mock_mode != "off":
-            from tests.fakes.mock_llm_provider import MockLLMProvider
             from tests.fakes.agent_responses import (
-                unit_test_pass, static_scan_clean, code_review_pass, doc_gen_pass,
+                code_dev_pass_t1,
+                code_dev_pass_t2,
+                code_dev_pass_t3,
+                code_dev_pass_t4,
+                code_review_pass,
+                doc_gen_pass,
+                static_scan_clean,
+                unit_test_pass,
             )
-            if confirmed or fix_scope in ("doc_only", "config"):
+            from tests.fakes.mock_llm_provider import MockLLMProvider
+            pass_arbitration = '{"conflicts": [], "total_severity": 0.0, "level": "pass", "next_action": "pass", "confidence": 0.9}'
+            if request.confirmed or request.fix_scope.value in ("doc_only", "config"):
                 # Confirming pass / doc-only / config → doc_gen LLM call
                 resume_responses = [
                     doc_gen_pass(),
                 ]
-            elif fix_scope in ("test_only", "targeted"):
-                # Targeted / test-only: unit_test → scan → review → arbitration
+            elif plan["target_node"] == "unit_test":
+                # Test-focused/general: unit_test → scan → review → arbitration
                 resume_responses = [
                     unit_test_pass(),
                     static_scan_clean(),
                     code_review_pass(),
-                    '{"conflicts": [], "total_severity": 0.0, "level": "pass", "next_action": "pass", "confidence": 0.9}',
+                    pass_arbitration,
+                ]
+            elif plan["target_node"] == "static_scan":
+                # Security/performance routes resume at static_scan → arbitration.
+                resume_responses = [static_scan_clean(), pass_arbitration]
+            elif plan["target_node"] == "code_review":
+                # Style routes resume at code_review → arbitration.
+                resume_responses = [code_review_pass(), pass_arbitration]
+            elif plan["target_node"] == "code_dev":
+                # Logic routes resume at code_dev, then downstream validation.
+                resume_responses = [
+                    code_dev_pass_t1(), code_dev_pass_t2(), code_dev_pass_t3(), code_dev_pass_t4(),
+                    unit_test_pass(), static_scan_clean(), code_review_pass(), pass_arbitration,
                 ]
             else:
                 # Full correction → unit_test → static_scan → code_review → arbitration(pass)
                 resume_responses = [
                     unit_test_pass(), static_scan_clean(),
                     code_review_pass(),
-                    '{"conflicts": [], "total_severity": 0.0, "level": "pass", "next_action": "pass", "confidence": 0.9}',
+                    pass_arbitration,
                 ]
 
             mock_provider = MockLLMProvider.from_responses(*resume_responses)
@@ -205,7 +275,16 @@ async def resume_pipeline(
             orchestrator.doc_gen.llm = mgr
             orchestrator.arbitration.llm = mgr
 
-        state = await orchestrator.resume(task_id, resolved_input, confirmed, fix_scope)
+        state = await orchestrator.resume(
+            task_id,
+            resolved_input,
+            request.confirmed,
+            request.fix_scope.value,
+            plan["fix_type"],
+            target_file=request.target_file,
+            target_line=request.target_line,
+            priority=request.priority,
+        )
         # Clear mock after resume completes to avoid polluting next run
         from app.llm.manager import LLMManager
         LLMManager.get_instance().clear_mock_provider()
@@ -216,6 +295,7 @@ async def resume_pipeline(
             "correction_confirmed": state.correction_confirmed,
             "completed": state.completed,
             "arbitration_report": state.arbitration_report,
+            "correction_plan": plan,
             "correction_history": [r.model_dump() if isinstance(r, CorrectionRecord) else r for r in state.correction_history],
             "node_timings": state.node_timings,
             "agent_confidences": state.agent_confidences,
@@ -225,6 +305,7 @@ async def resume_pipeline(
             "static_scan_output": state.static_scan_output,
             "code_review_output": state.code_review_output,
             "doc_gen_output": state.doc_gen_output,
+            "delivery_self_check": state.delivery_self_check,
             "error": state.error,
             "error_info": state.error_info,
             "package_zip_path": state.package_zip_path,
@@ -232,10 +313,48 @@ async def resume_pipeline(
         }
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/correction/preview/{task_id}")
+async def preview_correction(
+    task_id: str,
+    payload: CorrectionResumeRequest | None = Body(default=None),
+    correction_input: str = Query("", description="Human correction notes / fix direction"),
+    confirmed: bool = Query(False, description="True when human confirms pass, False when providing corrections"),
+    fix_type: str = Query("", description="security | coverage | logic | style | performance | general"),
+    fix_scope: str = Query("full", description="full | test_only | doc_only | config"),
+    hitl_input: str = Query("", description="Legacy HITL input, kept for backward compat"),
+    orchestrator: AgentOrchestrator = Depends(get_orchestrator),
+):
+    """Preview correction routing before resuming the graph."""
+    try:
+        state = await orchestrator.get_or_recover_state(task_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+        request = make_resume_request(
+            payload,
+            correction_input=correction_input,
+            confirmed=confirmed,
+            fix_type=fix_type,
+            fix_scope=fix_scope,
+            hitl_input=hitl_input,
+        )
+        return {
+            "task_id": task_id,
+            "correction_active": state.correction_active,
+            "current_stage": state.current_stage,
+            "plan": build_correction_plan(state, request),
+        }
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @router.get("/state/{task_id}")
@@ -244,7 +363,7 @@ async def get_task_state(
     orchestrator: AgentOrchestrator = Depends(get_orchestrator),
 ):
     """Get current pipeline state for a task (includes checkpoint)."""
-    state = orchestrator.get_state(task_id)
+    state = await orchestrator.get_or_recover_state(task_id)
     if state is None:
         raise HTTPException(status_code=404, detail=f"No state found for task {task_id}")
     return {
@@ -257,6 +376,7 @@ async def get_task_state(
         "fix_count": state.fix_count,
         "agent_confidences": state.agent_confidences,
         "arbitration_report": state.arbitration_report,
+        "correction_history": [r.model_dump() if isinstance(r, CorrectionRecord) else r for r in state.correction_history],
         "node_timings": state.node_timings,
         "token_usage": state.token_usage,
         "planning_output": state.planning_output,
@@ -266,11 +386,24 @@ async def get_task_state(
         "static_scan_output": state.static_scan_output,
         "code_review_output": state.code_review_output,
         "doc_gen_output": state.doc_gen_output,
+        "delivery_self_check": state.delivery_self_check,
         "error": state.error,
         "error_info": state.error_info,
         "package_zip_path": state.package_zip_path,
         "package_version": state.package_version,
     }
+
+
+@router.get("/state/{task_id}/summary")
+async def get_task_state_summary(
+    task_id: str,
+    orchestrator: AgentOrchestrator = Depends(get_orchestrator),
+):
+    """Get a compact task state for high-frequency UI polling."""
+    state = await orchestrator.get_or_recover_state(task_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"No state found for task {task_id}")
+    return _state_summary(state)
 
 
 @router.get("/trust-scores")
@@ -343,7 +476,7 @@ async def ws_task(task_id: str, websocket: WebSocket):
     q = await event_bus.subscribe(task_id)
     try:
         orchestrator = await get_orchestrator()
-        current = orchestrator.get_state(task_id)
+        current = await orchestrator.get_or_recover_state(task_id)
         if current:
             await websocket.send_json({
                 "event": "snapshot",

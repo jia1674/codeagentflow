@@ -27,13 +27,17 @@
                         │
                         ▼
                    Correction ◄── 人工修正介入
-                   /    |    \
-          confirmed  test_only  doc_only/config
-              │         │            │
-              ▼         ▼            ▼
-         DocPackage  UnitTest    DocPackage
-              │         │            │
-              ▼         └────┬───────┘
+              /        |             \
+     confirmed  doc_only/config   full/test_only
+        │              │                │
+        ▼              ▼                ▼
+   DocPackage     DocPackage     FixType 精准路由
+                                      │
+                   ┌──────────────────┼──────────────────┐
+                   ▼                  ▼                  ▼
+                CodeDev           UnitTest          StaticScan/Review
+                   │                  │                  │
+                   └──────────────────┴──────────────────┘
         .zip 版本化交付  →  Arbitration → ...
 
 **7 节点流水线**：`规划 → 编码 → 单测 → 扫描‖评审(并行) → 仲裁 → 修正(人工) → 交付`
@@ -41,13 +45,17 @@
 **核心特性**：
 - **WebSocket 实时推送**：节点完成即时推送前端，轮询自动降级
 - 置信度加权 × 动态信任衰减 × 四维冲突检测 → 统一人工修正节点
-- **4 种修正路由**：全量重跑 / 仅重新测试 / 仅更新文档 / 仅配置变更
+- **4 种 FixScope + 6 种 FixType 精准路由**：全量修正按 security/logic/style/performance/coverage/general 跳转到最相关节点；test_only 强制重测；doc_only/config 直达交付
 - 单元测试**实际执行**（pytest 沙箱），非仅 AST 语法门
+- 交付前**代码自检**：import 检查、`pytest --collect-only`、依赖清单检查，报告写入 ZIP
 - 静态扫描 & 代码评审**并行执行**，减少 wall-time ~25%
 - LLM 瞬时错误**自动重试**（429/503/timeout，指数退避 3 次）
-- 修正指令**结构化解析**（6 种 FixType × 4 种 FixScope × 修正历史追踪）
+- Agent 输出**角色自检 + 反馈式重试**：按 planning/code_dev/unit_test/static_scan/code_review/doc_gen/arbitration 分角色校验输出边界，明显坏格式、占位实现、越界输出会带自检反馈重试
+- Agent Prompt **版本化/公开工作流/职责边界强化**：`config/prompts/*_agent.v1.yaml` 外置管理，支持 `CODEAGENTFLOW_PROMPT_VERSION` 切换；7 个 Agent 均内置公开检查点，Planning 输出 `test_plan/doc_plan`，Arbitration 支持结构化 `fix_plan`
+- 修正指令**结构化解析与证据注入**（6 种 FixType × 4 种 FixScope × 修正历史追踪 × 失败证据 × 修改边界）
 - 版本化交付（`_v{N}.zip`，含 CHANGELOG、质量评分、Dockerfile）
 - **CI/CD 自动化**：GitHub Actions（ruff + pytest + pip-audit）
+- **三层记忆系统**：L2 情节记忆（PipelineEpisode 持久化，流水线状态恢复）+ L3 语义记忆（跨任务知识复用，自动从交付物提取），DB 不可用时自动降级
 
 ## 快速开始
 
@@ -106,7 +114,7 @@ curl -X POST "http://localhost:8000/api/agent/run/demo3?requirement=数据导出
 | 静态分析 | Ruff 0.5+ |
 | 部署 | Docker Compose |
 | CI/CD | GitHub Actions（ruff + pytest + pip-audit） |
-| 测试 | pytest 9.0+ + pytest-asyncio（272 tests） |
+| 测试 | pytest 9.0+ + pytest-asyncio（325 tests，302 unit + 23 integration） |
 
 ## 配置
 
@@ -128,8 +136,8 @@ curl -X POST "http://localhost:8000/api/agent/run/demo3?requirement=数据导出
 | `GET` | `/health` | 健康检查 |
 | `GET` | `/api/agent/models` | 可用 LLM 模型列表 |
 | `POST` | `/api/agent/run/{task_id}` | 启动流水线（异步后台执行） |
-| `GET` | `/api/agent/state/{task_id}` | 查询任务状态（含 test_results、package_version） |
-| `POST` | `/api/agent/resume/{task_id}` | 人工修正介入（支持 fix_type + fix_scope + confirmed） |
+| `GET` | `/api/agent/state/{task_id}` | 查询任务状态（含 test_results、delivery_self_check、package_version） |
+| `POST` | `/api/agent/resume/{task_id}` | 人工修正介入（支持 `fix_type` + `fix_scope` + `confirmed`；前端修正类型会透传到后端路由） |
 | `GET` | `/api/agent/trust-scores` | Agent 信任分数 |
 | `GET` | `/api/agent/package/{task_id}/versions` | 查询版本化交付物列表 |
 | `GET` | `/api/agent/download/{task_id}` | 下载交付物 ZIP（支持 `?version=N`） |
@@ -144,22 +152,27 @@ codeagentflow/
 ├── app/
 │   ├── api/              # FastAPI 路由层（含 WebSocket endpoint）
 │   ├── core/             # 配置、中间件、依赖注入、EventBus
-│   ├── orchestration/    # LangGraph 编排引擎（7 节点 + 4 路由）
-│   ├── agents/           # Agent 实现（7 种 System Prompt + Arbitration）
+│   ├── orchestration/    # LangGraph 编排引擎（7 节点 + FixScope/FixType 修正路由）
+│   ├── correction/       # 修正上下文、失败证据优先级、修改边界和收敛保护
+│   ├── delivery/         # 交付打包辅助、质量门、交付前自检
+│   ├── agents/           # Agent 实现（Prompt 加载 + 输出契约/自检 + Arbitration）
 │   ├── llm/              # LLM 管理器（6 厂商 × 21 模型）
 │   ├── context/          # 四层上下文管理（压缩/注入/权限）
 │   ├── harness/          # 沙箱、熔断、工具白名单
 │   ├── mcp/              # MCP 消息总线 + 工具注册
-│   ├── rag/              # RAG 分块/索引/检索
+│   ├── memory/           # 三层记忆系统（EpisodeStore/SemanticStore/Metrics）
+│   ├── models/           # ORM 模型（含 PipelineEpisode/SemanticMemory）
+│   ├── rag/              # RAG 分块(AST)/索引(多Provider)/检索(RRF Rerank)
 │   └── observability/    # 全链路日志/追踪
 ├── frontend/
 │   └── app.py            # Streamlit 工作台（WebSocket 混合模式 + 并行 DAG）
 ├── tests/
-│   ├── unit/             # 单元测试（254 tests）
-│   ├── integration/      # 集成测试（18 tests）
+│   ├── unit/             # 单元测试（302 tests）
+│   ├── integration/      # 集成测试（23 tests）
 │   └── fakes/            # Mock LLM 基础设施
 ├── docker/               # Dockerfile × 2 + Compose
 ├── config/               # Agent/Tools/LLM YAML 配置
+│   └── prompts/          # Agent Prompt 版本文件（*.v1.yaml）
 ├── requirements.txt      # 开发依赖（>= 范围）
 └── requirements-lock.txt # 精确版本锁定（可重现构建）
 ```

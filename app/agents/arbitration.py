@@ -453,8 +453,8 @@ class ArbitrationEngine:
 class ArbitrationAgent(AgentBase):
     """Arbitration Agent V2 — confidence-weighted voting + trust decay + 4-dimension detection + 3-level routing."""
 
-    def __init__(self, llm_manager=None, observer=None):
-        super().__init__("arbitration_agent", ARBITRATION_SYSTEM, llm_manager, observer)
+    def __init__(self, llm_manager=None, observer=None, prompt_version: str | None = None):
+        super().__init__("arbitration_agent", ARBITRATION_SYSTEM, llm_manager, observer, prompt_version)
         self.engine = ArbitrationEngine()
 
     async def arbitrate(

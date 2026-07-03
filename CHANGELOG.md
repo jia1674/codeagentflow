@@ -2,6 +2,89 @@
 
 All notable changes to CodeAgentFlow.
 
+## [0.2.2] — 2026-07-02
+
+### 人工修正精准路由
+- **前端 fix_type 透传**：人工修正面板的“修正类型”下拉现在随 `/api/agent/resume/{task_id}` 一起提交，不再只作为展示控件
+- **后端 resume 参数扩展**：`POST /api/agent/resume/{task_id}` 新增 `fix_type`，与 `fix_scope`、`confirmed` 一起驱动恢复路线
+- **FixType 目标节点生效**：`security/performance → static_scan`，`logic → code_dev`，`style → code_review`，`coverage/general → unit_test`
+- **FixScope 优先级明确**：`test_only` 强制从单测恢复；`doc_only/config/confirmed` 直达 `doc_package`
+- **修正指令合并修复**：`correction` 节点保留 API/前端显式传入的 `fix_type/fix_scope`，避免被文本关键词二次解析覆盖
+- **Mock resume 对齐**：mock golden/fix/hitl 恢复路线按目标节点补齐预置响应，避免精准路由后响应队列错位
+
+### 验证
+- `tests/unit/orchestration/test_graph.py tests/unit/memory/test_episode_store.py`：61 passed
+- `tests/unit/agents/test_agent_base.py tests/unit/agents/test_arbitration.py tests/unit/orchestration/test_graph.py`：103 passed
+- `tests/integration/test_agent_api.py`：8 passed
+- `ruff check --select I,F401 app/agents app/delivery app/orchestration/graph.py tests/unit/...`：passed
+
+### 交付前代码自检
+- **Delivery self-check**：`doc_package` 前新增 import 检查、`pytest --collect-only`、依赖清单检查
+- **质量门接入**：质量报告新增“交付自检”维度，自检失败会拉低综合评分
+- **交付报告入包**：ZIP 新增 `reports/delivery_self_check.md`
+- **状态透出**：`GET /api/agent/state/{task_id}` 和 resume 返回体新增 `delivery_self_check`
+- **依赖提取修正**：本地包导入（如 `app.*`）不再被误判为 PyPI 依赖
+- **冷启动恢复**：EpisodeStore 持久化并恢复 `delivery_self_check`
+
+### 结构优化
+- **交付模块拆分**：新增 `app/delivery/`，集中放置交付格式化、AST 提取、运行清单生成、质量门和交付前自检
+- **编排职责收敛**：`app/orchestration/graph.py` 移除交付私有辅助函数，`doc_package` 节点改为调用独立 delivery 模块
+- **测试入口对齐**：交付相关单元测试直接覆盖 `app.delivery.*` 公共函数，减少对 `AgentOrchestrator` 私有方法的耦合
+
+### Agent Prompt 与输出契约
+- **Prompt 版本化**：新增 `config/prompts/*_agent.v1.yaml`，Agent 启动时优先加载外置 v1 prompt，缺失时回退内置 prompt
+- **版本追踪**：Agent 实例新增 `prompt_version` 和 `prompt_source`，支持 `CODEAGENTFLOW_PROMPT_VERSION` 环境变量切换版本
+- **输出契约强化**：新增 `app/agents/contracts.py`，为 planning/code_dev/unit_test/static_scan/code_review/doc_gen/arbitration 定义 Pydantic 输出契约
+- **兼容式校验**：LLM JSON 输出统一校验和默认值补齐；结构错误时写入 `raw` 与 `contract_errors`，供后续仲裁/质量门识别
+- **配置对齐**：`config/agents.yaml` 为每个 Agent 标注 `prompt_version: v1`
+- **Agent 自检细分**：新增 `app/agents/self_check.py`，按 Agent 角色检查空输出、契约错误、占位实现、测试缺 assert、越界输出等硬问题
+- **反馈式重试**：`_execute_agent_with_retry()` 除 429/503/timeout 外，支持把自检失败原因追加到 prompt 后重试；低覆盖、文档不完整等质量问题保留给仲裁/质量门处理
+- **能力边界明确**：7 个 v1 prompt 增加“能力边界”约束，运行时自检同步守住关键边界
+- **v1 提示词质量增强**：Planning 的 `sub_tasks` 限定为实现任务，CodeDev 强化最小可运行改动，UnitTest 增加 import/回归测试要求，Scan/Review 去重分工，DocGen 追溯 AST 硬事实，Arbitration 输出结构化修复建议和 HITL 阈值
+- **公开工作流检查点**：7 个 v1 prompt 增加“公开工作流（不要输出推理过程，只按此执行）”，将任务分类、文件选择、测试映射、证据归并、修复路由等步骤固化为可执行检查点
+- **规划/仲裁契约扩展**：Planning 新增 `test_plan/doc_plan`，测试与文档目标不再混入实现子任务；Arbitration 支持结构化 `fix_plan`，并兼容对象/数组形式的 `suggested_fix`
+- **修正证据优先级**：`app/correction/context.py` 优先注入 pytest 失败与 Agent 契约错误，再注入高危扫描、评审 must_fix、仲裁建议和交付自检，减少修正 Agent 偏离真实失败点
+
+### 修正 Agent 优化
+- **结构化修正上下文**：新增 `app/correction/context.py`，集中生成用户修正指令、失败证据、历史修正、修改边界和验证要求
+- **失败证据注入**：修正 prompt 自动携带 `arbitration.suggested_fix/conflicts`、`pytest` 失败、静态扫描问题、评审 `must_fix`、交付自检问题和错误信息
+- **修改边界约束**：按目标 Agent 注入不同边界，例如 code_dev 最小 diff、unit_test 只写 pytest、doc_gen 只改文档
+- **无效修正升级**：连续修正后代码仍无变化时自动追加 `deadlock` 冲突并升级到 HITL，避免无限 fix_once
+
+## [0.2.1] — 2026-06-30
+
+### 三层记忆系统
+- **L2 情节记忆（EpisodeStore）**：PipelineEpisode 持久化全流水线状态（20 个关键字段），支持冷启动恢复
+- **L3 语义记忆（SemanticStore）**：跨任务知识复用，自动从交付物提取 pattern/error_fix/architecture，pgvector 向量相似搜索
+- **MemoryMetrics**：情节/语义存储可观测性监控
+- **DB 降级保护**：所有记忆组件在数据库不可用时自动降级，不影响核心流水线
+
+### WebSocket 实时推送
+- **EventBus**：进程内 pub/sub，per-task asyncio.Queue 事件通道
+- **graph.astream 改造**：run() 和 resume() 改为 astream 流式执行，每节点完成即推送事件
+- **WebSocket endpoint**：`WS /api/agent/ws/{task_id}` — 实时推送 node_completed 事件 + 连接时快照
+- **前端混合模式**：WebSocket 实时更新为主 + 3s 降级轮询，含连接状态指示器
+
+### 增量修正路由
+- **FixScope 扩展**：FULL / TEST_ONLY / DOC_ONLY / CONFIG（删除 TARGETED）
+- **快速通道**：DOC_ONLY/CONFIG 直达 doc_package（跳过 unit_test→scan‖review→arbitration 全链路）
+- **前端下拉 4 选项**：全量重跑 / 仅重新测试 / 仅更新文档 / 仅配置变更
+
+### RAG 端到端集成
+- planning 节点：RAG 检索相似历史需求 → 参考其拆解结构
+- code_dev 节点：RAG 检索相似代码片段 → 注入为 few-shot 上下文
+- doc_package 节点：自动将产物 chunk + embed + index 写入知识库
+- Embedding 多 Provider：阿里云 DashScope text-embedding-v3 / OpenAI / 本地 BGE-M3
+- Reranker：RRF 零成本融合 + Cross-encoder / LLM 可选
+- pgvector HNSW 索引 (vector_cosine_ops, m=16, ef_construction=64)
+
+### 修复与优化
+- **to_state_dict 完整状态恢复**：从 _PERSIST_KEYS 6 个扩展到 20 个，恢复全量 Agent 输出
+- **resume() 冷启动恢复**：MemorySaver 为空时自动从 EpisodeStore 恢复状态
+- **DB-before-LLM 守护**：RAG 注入前检查数据库可用性，防止 mock LLM 响应被消耗
+- **语义嵌入实际生成**：SemanticStore 从 RAG embedding provider 获取真实向量，支持余弦距离搜索
+- **异步引擎连接超时**：connect_args timeout=3s + command_timeout=5s，快速检测 DB 不可用
+
 ## [0.2.0] — 2026-06-29
 
 ### 流水线重构 — 修正Agent + 文档打包合并

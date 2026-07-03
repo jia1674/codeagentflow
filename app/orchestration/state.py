@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import operator
 from enum import Enum
 from typing import Annotated, Any
 
@@ -98,6 +97,7 @@ class GlobalState(BaseModel):
     doc_gen_output: dict | None = None
     package_zip_path: str | None = None
     package_version: int = 1
+    delivery_self_check: dict | None = None
 
     # ── Agent confidence values ──
     agent_confidences: Annotated[dict[str, float], _merge_dicts] = Field(default_factory=dict)
@@ -126,6 +126,7 @@ class GlobalState(BaseModel):
     current_stage: str = "planning"
     error: str | None = None
     error_info: dict | None = None  # {"code": "LLM_API_ERROR", "type": "llm", "message": "...", "stage": "code_dev"}
+    quality_score: int = 0
     completed: bool = False
 
     # ── Metadata ──

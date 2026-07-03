@@ -27,6 +27,12 @@ class RAGSettings(BaseSettings):
     chunk_overlap_tokens: int = Field(default=150, alias="RAG_CHUNK_OVERLAP_TOKENS")
     top_k: int = Field(default=4, alias="RAG_TOP_K")
     llm_rerank_threshold: float = Field(default=0.3, alias="RAG_LLM_RERANK_THRESHOLD")
+    embedding_provider: str = Field(default="dashscope", alias="RAG_EMBEDDING_PROVIDER")
+    embedding_model: str = Field(default="text-embedding-v3", alias="RAG_EMBEDDING_MODEL")
+    embedding_dim: int = Field(default=1024, alias="RAG_EMBEDDING_DIM")
+    reranker: str = Field(default="rrf", alias="RAG_RERANKER")
+    index_quality_threshold: int = Field(default=50, alias="RAG_INDEX_QUALITY_THRESHOLD")
+    query_expand: bool = Field(default=True, alias="RAG_QUERY_EXPAND")
 
 
 class LLMProviderConfig(BaseSettings):
@@ -67,6 +73,8 @@ class Settings(BaseSettings):
     openai_base_url: str = Field(default="https://api.openai.com/v1", alias="OPENAI_BASE_URL")
     deepseek_api_key: str = Field(default="", alias="DEEPSEEK_API_KEY")
     deepseek_base_url: str = Field(default="https://api.deepseek.com/v1", alias="DEEPSEEK_BASE_URL")
+    dashscope_api_key: str = Field(default="", alias="DASHSCOPE_API_KEY")
+    dashscope_base_url: str = Field(default="https://dashscope.aliyuncs.com/compatible-mode/v1", alias="DASHSCOPE_BASE_URL")
     ollama_base_url: str = Field(default="http://ollama:11434/v1", alias="OLLAMA_BASE_URL")
     ollama_model: str = Field(default="qwen2.5-coder:7b", alias="OLLAMA_MODEL")
 

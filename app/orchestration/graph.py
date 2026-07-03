@@ -1,24 +1,28 @@
 from __future__ import annotations
 
-import asyncio
 import ast
+import asyncio
 import io
 import json
 import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
-from typing import Any, Literal
+from typing import Literal
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 
 from app.agents.arbitration import (
     ArbitrationAgent,
+    Conflict,
     ConflictReport,
+    ConflictType,
+    RouteAction,
     TrustScore,
 )
 from app.agents.base import (
@@ -29,13 +33,41 @@ from app.agents.base import (
     StaticScanAgent,
     UnitTestAgent,
 )
+from app.agents.self_check import check_agent_output
+from app.core.config import get_settings
 from app.core.event_bus import event_bus
+from app.correction.context import build_correction_note
+from app.delivery.formatters import (
+    fmt_overview_readme,
+    fmt_plan_md,
+    fmt_review_md,
+    fmt_scan_md,
+    split_doc_sections,
+)
+from app.delivery.inspectors import (
+    extract_fastapi_routes,
+    extract_imports,
+    extract_pydantic_models,
+)
+from app.delivery.manifests import (
+    generate_changelog,
+    generate_dockerfile,
+    generate_makefile,
+    generate_requirements_txt,
+)
+from app.delivery.quality import quality_gate
+from app.delivery.self_check import (
+    fmt_delivery_self_check_md,
+    run_delivery_self_check,
+    write_generated_files,
+)
 from app.orchestration.state import (
+    FIX_TYPE_INJECTION_TARGETS,
+    FIX_TYPE_TARGET_NODE,
     CorrectionInstruction,
     CorrectionRecord,
     FixScope,
     FixType,
-    FIX_TYPE_INJECTION_TARGETS,
     GlobalState,
 )
 
@@ -121,8 +153,9 @@ def _error_result(exc: Exception, node: str) -> dict:
 
 def _check_empty_output(raw_json: dict, agent_role: str) -> dict | None:
     """Return error dict if agent produced empty output, else None."""
-    if raw_json == {} or raw_json is None:
-        msg = f"{agent_role} 返回空结果，LLM 调用可能失败（检查 API Key 或模型配置）"
+    check = check_agent_output(agent_role, raw_json)
+    if not check.passed:
+        msg = f"{agent_role} 输出自检失败：{'; '.join(check.issues[:5])}"
         return _error_result(RuntimeError(msg), agent_role)
     return None
 
@@ -130,10 +163,16 @@ def _check_empty_output(raw_json: dict, agent_role: str) -> dict | None:
 class AgentOrchestrator:
     """Builds and runs the LangGraph state graph for the 7-agent pipeline."""
 
-    def __init__(self, llm_manager=None, observer=None, context_manager=None):
+    def __init__(self, llm_manager=None, observer=None, context_manager=None, db_session_factory=None):
         self.llm = llm_manager
         self.obs = observer
         self.ctx = context_manager
+        self._db_session_factory = db_session_factory
+        self._rag_retriever = None
+        self._rag_indexer = None
+        self._episode_store = None
+        self._semantic_store = None
+        self._rag_db_ok = True  # set to False when DB is confirmed unreachable
 
         # Agent instances
         self.planning = PlanningAgent(llm_manager=llm_manager, observer=observer)
@@ -218,8 +257,17 @@ class AgentOrchestrator:
             return "to_doc_package"
         if state.fix_scope in (FixScope.DOC_ONLY, FixScope.CONFIG):
             return "to_doc_package"
-        # FULL / TEST_ONLY both go through unit_test (scope distinction via prompt injection)
-        return "to_unit_test"
+        if state.fix_scope == FixScope.TEST_ONLY:
+            return "to_unit_test"
+
+        instr = self._coerce_correction_instruction(state.correction_instruction)
+        target_node = FIX_TYPE_TARGET_NODE.get(instr.fix_type, NODE_UNIT_TEST)
+        return {
+            NODE_CODE_DEV: "to_code_dev",
+            NODE_STATIC_SCAN: "to_static_scan",
+            NODE_CODE_REVIEW: "to_code_review",
+            NODE_UNIT_TEST: "to_unit_test",
+        }.get(target_node, "to_unit_test")
 
     # ── Node implementations ──
 
@@ -229,6 +277,9 @@ class AgentOrchestrator:
         t0 = time.time()
         try:
             prompt = await self._build_prompt(state, "planning_agent")
+            rag_ctx = await self._inject_rag_context(state.requirement, "planning")
+            if rag_ctx:
+                prompt = f"{rag_ctx}\n\n---\n\n{prompt}"
             output = await self._execute_agent_with_retry(
                 self.planning, state.task_id, state.requirement, prompt, NODE_PLANNING,
             )
@@ -264,6 +315,11 @@ class AgentOrchestrator:
             for task in sub_tasks:
                 deps_summary = self._deps_summary(completed, task.get("dependencies", []))
                 prompt = self._build_task_prompt(task, deps_summary, state.requirement)
+                rag_ctx = await self._inject_rag_context(
+                    f"{state.requirement} {task.get('description', '')} {task.get('phase', '')}", "code_dev",
+                )
+                if rag_ctx:
+                    prompt = f"{rag_ctx}\n\n---\n\n{prompt}"
                 output = await self._execute_agent_with_retry(
                     self.code_dev, state.task_id, state.requirement, prompt, NODE_CODE_DEV,
                 )
@@ -276,6 +332,8 @@ class AgentOrchestrator:
                 for f in task_files:
                     content = f.get("content", "")
                     path = f.get("path", "untitled.py")
+                    if not str(path).endswith(".py"):
+                        continue
                     for attempt in range(2):
                         try:
                             ast.parse(content)
@@ -472,12 +530,14 @@ class AgentOrchestrator:
 
             # Correction verification: compare against pre-correction snapshot
             correction_verification = ""
+            correction_stalled = False
             if state.correction_snapshot:
                 current_snapshot = self._take_snapshot(state)
                 diff = self._compute_diff_summary(state.correction_snapshot, current_snapshot)
                 correction_verification = f"\n\n[修正效果验证] {diff}"
                 if "未变化" in diff and state.fix_count > 0:
                     correction_verification += "\n⚠️ 代码未发生变更，修正可能未生效"
+                correction_stalled = "代码文件未变化" in diff and state.fix_count >= 2
 
             report = await self.arbitration.arbitrate(
                 task_id=state.task_id,
@@ -488,6 +548,10 @@ class AgentOrchestrator:
                 scan_context=self._fmt_scan(state),
                 review_context=self._fmt_review(state),
             )
+
+            # Update trust scores
+            if correction_stalled:
+                self._force_hitl_for_stalled_correction(report)
 
             # Update trust scores
             self.arbitration.record_arbitration_result(self.trust_scores, report)
@@ -514,9 +578,9 @@ class AgentOrchestrator:
         try:
             # ── AST-based hard facts extraction ──
             code_files = (state.code_dev_output or {}).get("files", [])
-            imports_list = self._extract_imports(code_files)
-            ast_routes = self._extract_fastapi_routes(code_files)
-            pydantic_models = self._extract_pydantic_models(code_files)
+            imports_list = extract_imports(code_files)
+            ast_routes = extract_fastapi_routes(code_files)
+            pydantic_models = extract_pydantic_models(code_files)
 
             # Version based on correction history
             version = max(1, len(state.correction_history) + 1)
@@ -571,8 +635,12 @@ class AgentOrchestrator:
 
             doc_output = output.raw_json
 
-            # ── Phase 2: Quality gate ──
-            quality_report = self._quality_gate(doc_output, imports_list, ast_routes, state)
+            # ── Phase 2: Delivery self-check + quality gate ──
+            test_files = (state.unit_test_output or {}).get("tests", [])
+            delivery_self_check = run_delivery_self_check(code_files, test_files, imports_list)
+            quality_report, quality_score = quality_gate(
+                doc_output, imports_list, ast_routes, state, delivery_self_check,
+            )
 
             # ── Phase 3: Package into versioned zip ──
             task_id = state.task_id
@@ -583,7 +651,7 @@ class AgentOrchestrator:
             with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
                 # 1. Planning
                 if state.planning_output:
-                    zf.writestr(f"{task_id}/v{version}/docs/01_planning.md", self._fmt_plan_md(state.planning_output))
+                    zf.writestr(f"{task_id}/v{version}/docs/01_planning.md", fmt_plan_md(state.planning_output))
 
                 # 2. Code files
                 if state.code_dev_output:
@@ -603,15 +671,15 @@ class AgentOrchestrator:
 
                 # 4. Scan report
                 if state.static_scan_output:
-                    zf.writestr(f"{task_id}/v{version}/reports/scan_report.md", self._fmt_scan_md(state.static_scan_output))
+                    zf.writestr(f"{task_id}/v{version}/reports/scan_report.md", fmt_scan_md(state.static_scan_output))
 
                 # 5. Review report
                 if state.code_review_output:
-                    zf.writestr(f"{task_id}/v{version}/reports/review_report.md", self._fmt_review_md(state.code_review_output))
+                    zf.writestr(f"{task_id}/v{version}/reports/review_report.md", fmt_review_md(state.code_review_output))
 
                 # 6. Smart-layered documentation from LLM
                 if doc_output:
-                    readme_content, api_content, advanced_content = self._split_doc_sections(doc_output)
+                    readme_content, api_content, advanced_content = split_doc_sections(doc_output)
                     if readme_content:
                         zf.writestr(f"{task_id}/v{version}/README.md", readme_content)
                     if api_content:
@@ -625,20 +693,23 @@ class AgentOrchestrator:
                                 json.dumps(state.arbitration_report, indent=2, ensure_ascii=False))
 
                 # 8. Dependencies & runtime files
-                if imports_list:
-                    zf.writestr(f"{task_id}/v{version}/requirements.txt", self._generate_requirements_txt(imports_list))
-                zf.writestr(f"{task_id}/v{version}/Makefile", self._generate_makefile(state))
-                zf.writestr(f"{task_id}/v{version}/Dockerfile", self._generate_dockerfile(state, imports_list))
+                zf.writestr(f"{task_id}/v{version}/requirements.txt", generate_requirements_txt(imports_list))
+                zf.writestr(f"{task_id}/v{version}/Makefile", generate_makefile(state))
+                zf.writestr(f"{task_id}/v{version}/Dockerfile", generate_dockerfile(state, imports_list))
 
                 # 9. Quality report
                 zf.writestr(f"{task_id}/v{version}/reports/quality_report.md", quality_report)
+                zf.writestr(
+                    f"{task_id}/v{version}/reports/delivery_self_check.md",
+                    fmt_delivery_self_check_md(delivery_self_check),
+                )
 
                 # 10. Overview README with quality scores
-                zf.writestr(f"{task_id}/v{version}/OVERVIEW.md", self._fmt_overview_readme(state, version, quality_report))
+                zf.writestr(f"{task_id}/v{version}/OVERVIEW.md", fmt_overview_readme(state, version, quality_report))
 
                 # 11. CHANGELOG
                 if state.correction_history:
-                    zf.writestr(f"{task_id}/v{version}/CHANGELOG.md", self._generate_changelog(state))
+                    zf.writestr(f"{task_id}/v{version}/CHANGELOG.md", generate_changelog(state, CorrectionRecord))
 
             # Write zip to disk
             zip_path = os.path.join(os.getcwd(), "exports", f"{task_id}_v{version}.zip")
@@ -650,10 +721,15 @@ class AgentOrchestrator:
             with open(latest_path, "wb") as f:
                 f.write(zip_buf.getvalue())
 
+            # RAG auto-indexing: ingest generated code into knowledge base (gated by quality)
+            await self._rag_index_artifacts(task_id, code_files, quality_score)
+
             return {
                 "doc_gen_output": doc_output,
+                "delivery_self_check": delivery_self_check,
                 "package_zip_path": zip_path,
                 "package_version": version,
+                "quality_score": quality_score,
                 "current_stage": "completed",
                 "completed": True,
                 "node_timings": {**state.node_timings, NODE_DOC_PACKAGE: round(time.time() - t0, 3)},
@@ -674,8 +750,8 @@ class AgentOrchestrator:
             if not state.correction_snapshot:
                 result["correction_snapshot"] = self._take_snapshot(state)
 
-            # Parse structured instruction
-            instr = self._parse_correction_instruction(state.correction_input or state.hitl_input or "")
+            # Parse structured instruction, preserving API-provided fix_type/fix_scope.
+            instr = self._resolve_correction_instruction(state)
             result["correction_instruction"] = instr.model_dump()
             result["fix_scope"] = instr.fix_scope.value
 
@@ -707,6 +783,98 @@ class AgentOrchestrator:
                 result["correction_snapshot"] = {}
 
         return result
+
+    # ── RAG helpers ──
+
+    def _get_rag_retriever(self):
+        if self._rag_retriever is None and self._db_session_factory is not None:
+            from app.rag.retriever import RAGRetriever
+            self._rag_retriever = RAGRetriever(llm_manager=self.llm)
+        return self._rag_retriever
+
+    def _get_rag_indexer(self):
+        if self._rag_indexer is None and self._db_session_factory is not None:
+            from app.rag.indexer import RAGIndexer
+            self._rag_indexer = RAGIndexer()
+        return self._rag_indexer
+
+    @property
+    def episode_store(self):
+        if self._episode_store is None and self._db_session_factory is not None:
+            from app.memory.episode_store import EpisodeStore
+            self._episode_store = EpisodeStore(self._db_session_factory)
+        return self._episode_store
+
+    @property
+    def semantic_store(self):
+        if self._semantic_store is None and self._db_session_factory is not None:
+            from app.memory.semantic_store import SemanticStore
+            self._semantic_store = SemanticStore(self._db_session_factory)
+        return self._semantic_store
+
+    async def _inject_rag_context(self, query: str, node: str) -> str:
+        """Search RAG for similar chunks and format them as prompt context."""
+        retriever = self._get_rag_retriever()
+        if retriever is None or self._db_session_factory is None or not self._rag_db_ok:
+            return ""
+        try:
+            # Verify DB is reachable before any RAG operations (query expansion
+            # consumes LLM calls and would steal mock responses in test mode).
+            from sqlalchemy import text
+            async with self._db_session_factory() as db:
+                await db.execute(text("SELECT 1"))
+            code_type_filter = "python" if node == "code_dev" else None
+            async with self._db_session_factory() as db:
+                results = await retriever.search(query, db, top_k=3, rerank=True, code_type=code_type_filter)
+            if not results:
+                return ""
+            lines = ["\n## [RAG] 历史相似代码/文档参考"]
+            for i, r in enumerate(results):
+                source = r.get("source_file", "unknown")
+                relevance = r.get("relevance", 0)
+                content = r.get("chunk_content", "")[:800]
+                lines.append(f"\n### 参考 {i+1} (相关度: {relevance:.2f}, 来源: {source})")
+                lines.append(f"```python\n{content}\n```")
+            return "\n".join(lines)
+        except Exception:
+            self._rag_db_ok = False
+            return ""
+
+    async def _rag_index_artifacts(self, task_id: str, files: list[dict], quality_score: int = 0):
+        """Index generated code files into the RAG knowledge base.
+
+        Respects RAG_INDEX_QUALITY_THRESHOLD — code below threshold is skipped
+        to prevent low-quality artifacts from polluting the knowledge base.
+        """
+        indexer = self._get_rag_indexer()
+        if indexer is None or self._db_session_factory is None:
+            return
+        s = get_settings()
+        threshold = s.rag.index_quality_threshold
+        if quality_score < threshold:
+            logger.info(
+                f"RAG indexing skipped for task {task_id}: "
+                f"quality score {quality_score} < threshold {threshold}"
+            )
+            return
+        try:
+            from app.rag.chunker import CodeChunker
+            chunker = CodeChunker()
+            all_chunks = []
+            for f in files:
+                path = f.get("path", "untitled.py")
+                content = f.get("content", "")
+                if not content.strip():
+                    continue
+                chunks = chunker.chunk_file(path, content, code_type="python")
+                all_chunks.extend(c.to_dict() for c in chunks)
+            if all_chunks:
+                async with self._db_session_factory() as db:
+                    await indexer.index_chunks(all_chunks, db)
+                    await db.commit()
+                logger.info(f"RAG indexed {len(all_chunks)} chunks from task {task_id}")
+        except Exception:
+            logger.debug(f"RAG indexing skipped for task {task_id}", exc_info=True)
 
     # ── Helpers ──
 
@@ -751,11 +919,27 @@ class AgentOrchestrator:
     # ── LLM retry wrapper ──
 
     async def _execute_agent_with_retry(self, agent, task_id: str, requirement: str, prompt: str, node_name: str, max_retries: int = 3):
-        """Execute an agent with retry on transient LLM errors (429, 503, timeout)."""
+        """Execute an agent with retry on transient LLM errors and role-specific self-check failures."""
         last_error = None
+        current_prompt = prompt
         for attempt in range(max_retries):
             try:
-                return await agent.execute(task_id=task_id, task_requirement=requirement, prompt=prompt)
+                output = await agent.execute(task_id=task_id, task_requirement=requirement, prompt=current_prompt)
+                check = check_agent_output(agent.role, output.raw_json)
+                if check.passed:
+                    return output
+                last_error = RuntimeError(f"{agent.role} 输出自检失败：{'; '.join(check.issues[:5])}")
+                if check.retryable and attempt < max_retries - 1:
+                    logger.warning(
+                        "%s: agent self-check failed, retry %s/%s: %s",
+                        node_name,
+                        attempt + 1,
+                        max_retries,
+                        "; ".join(check.issues[:5]),
+                    )
+                    current_prompt = self._append_agent_self_check_feedback(prompt, check.feedback())
+                    continue
+                break
             except Exception as exc:
                 last_error = exc
                 err_info = _classify_error(exc, node_name)
@@ -768,6 +952,12 @@ class AgentOrchestrator:
                         continue
                 break
         raise last_error
+
+    @staticmethod
+    def _append_agent_self_check_feedback(prompt: str, feedback: str) -> str:
+        if not feedback:
+            return prompt
+        return f"{prompt}\n\n## Agent 输出自检反馈\n{feedback}"
 
     # ── Correction helpers ──
 
@@ -807,32 +997,62 @@ class AgentOrchestrator:
         )
 
     @staticmethod
+    def _coerce_correction_instruction(value) -> CorrectionInstruction:
+        """Normalize a stored correction instruction from dict/model/empty values."""
+        if isinstance(value, CorrectionInstruction):
+            return value
+        if isinstance(value, dict):
+            try:
+                return CorrectionInstruction(**value)
+            except Exception:
+                return CorrectionInstruction()
+        return CorrectionInstruction()
+
+    def _resolve_correction_instruction(self, state: GlobalState) -> CorrectionInstruction:
+        """Merge free-text parsing with explicit UI/API correction fields."""
+        parsed = self._parse_correction_instruction(state.correction_input or state.hitl_input or "")
+        explicit = self._coerce_correction_instruction(state.correction_instruction)
+
+        if explicit.fix_type != FixType.GENERAL or parsed.fix_type == FixType.GENERAL:
+            parsed.fix_type = explicit.fix_type
+        if explicit.target_file:
+            parsed.target_file = explicit.target_file
+        if explicit.target_line is not None:
+            parsed.target_line = explicit.target_line
+        parsed.action = explicit.action
+        if explicit.priority != "medium" or parsed.priority == "medium":
+            parsed.priority = explicit.priority
+        parsed.fix_scope = state.fix_scope if isinstance(state.fix_scope, FixScope) else FixScope(state.fix_scope)
+        if not parsed.instruction and explicit.instruction:
+            parsed.instruction = explicit.instruction
+        return parsed
+
+    @staticmethod
     def _target_agent_roles(instruction: CorrectionInstruction) -> list[str]:
         """Return the agent roles that should receive this correction."""
         return FIX_TYPE_INJECTION_TARGETS.get(instruction.fix_type, FIX_TYPE_INJECTION_TARGETS[FixType.GENERAL])
 
     def _format_correction_note(self, state: GlobalState, agent_role: str) -> str:
         """Build a correction note only if this agent_role is a target for the current fix_type."""
-        text = state.correction_input or state.hitl_input
-        if not text:
-            return ""
-        instr_raw = state.correction_instruction
-        if isinstance(instr_raw, dict):
-            fix_type = FixType(instr_raw.get("fix_type", "general"))
-            targets = FIX_TYPE_INJECTION_TARGETS.get(fix_type, FIX_TYPE_INJECTION_TARGETS[FixType.GENERAL])
-        else:
-            fix_type = instr_raw.fix_type
-            targets = self._target_agent_roles(instr_raw)
-        if fix_type != FixType.GENERAL and agent_role not in targets:
-            return ""
-        fix_label = fix_type.value if isinstance(fix_type, FixType) else str(fix_type)
-        history_note = ""
-        if len(state.correction_history) >= 2:
-            prev = state.correction_history[-2]
-            prev_text = getattr(prev, "input_text", "") or prev.get("input_text", "")
-            if prev_text:
-                history_note = f"\n[历史修正] 上轮修正: {prev_text[:200]}"
-        return f"[修正指令 · {fix_label}] {text}{history_note}"
+        return build_correction_note(state, agent_role)
+
+    @staticmethod
+    def _force_hitl_for_stalled_correction(report: ConflictReport) -> None:
+        """Escalate repeated no-diff corrections to HITL."""
+        report.conflicts.append(Conflict(
+            type=ConflictType.DEADLOCK.value,
+            severity=0.9,
+            involved_roles=["code_dev_agent", "arbitration_agent"],
+            weighted_score=0.9,
+            detail="连续修正后代码文件仍未变化，自动修正可能未收敛，需要人工明确目标文件或修复策略。",
+            evidence={"reason": "repeated_no_code_diff"},
+        ))
+        report.total_severity = max(report.total_severity, 0.9)
+        report.level = "heavy"
+        report.next_action = RouteAction.HITL.value
+        report.suggested_fix = (
+            "请人工指定需要修改的文件/函数/错误证据；若模型连续返回空 diff，建议缩小修正范围或切换模型。"
+        )
 
     @staticmethod
     def _take_snapshot(state: GlobalState) -> dict:
@@ -1039,25 +1259,11 @@ class AgentOrchestrator:
         """Execute pytest on generated code + tests in a sandbox temp directory."""
         try:
             with tempfile.TemporaryDirectory(prefix="pytest_sandbox_") as work_dir:
-                # Write code files
-                for f in code_files:
-                    path = f.get("path", "untitled.py")
-                    content = f.get("content", "")
-                    full = os.path.join(work_dir, path)
-                    os.makedirs(os.path.dirname(full), exist_ok=True)
-                    with open(full, "w", encoding="utf-8") as fh:
-                        fh.write(content)
-                # Write test files
-                for t in test_files:
-                    path = t.get("path", "test_untitled.py")
-                    content = t.get("content", "")
-                    full = os.path.join(work_dir, path)
-                    os.makedirs(os.path.dirname(full), exist_ok=True)
-                    with open(full, "w", encoding="utf-8") as fh:
-                        fh.write(content)
+                write_generated_files(work_dir, code_files, "untitled.py")
+                write_generated_files(work_dir, test_files, "test_untitled.py")
                 # Run pytest
                 result = subprocess.run(
-                    ["pytest", work_dir, "-q", "--tb=short"],
+                    [sys.executable, "-m", "pytest", work_dir, "-q", "--tb=short"],
                     capture_output=True, text=True, timeout=60, cwd=work_dir,
                 )
                 stdout = result.stdout
@@ -1209,491 +1415,6 @@ class AgentOrchestrator:
             lines.append("（无评审意见）")
         return "\n".join(lines)[:3000]
 
-    # ── Deliverable formatters for packaging ──
-
-    @staticmethod
-    def _fmt_plan_md(data: dict) -> str:
-        lines = ["# 规划文档\n"]
-        lines.append(f"## 架构说明\n{data.get('architecture_notes', 'N/A')}\n")
-        lines.append("## 技术栈\n{}\n".format(data.get("tech_stack_guess", "N/A")))
-        lines.append("## 数据模型")
-        for m in data.get("data_models", []):
-            lines.append(f"- {m}")
-        lines.append("")
-        lines.append("## API 端点")
-        for e in data.get("api_endpoints", []):
-            lines.append(f"- {e}")
-        lines.append("")
-        lines.append(f"## 风险提示\n{data.get('risk_notes', '无')}\n")
-        lines.append("## 子任务详情\n")
-        for t in data.get("sub_tasks", []):
-            deps = t.get("dependencies", [])
-            dep_str = f" (依赖: {', '.join(deps)})" if deps else ""
-            lines.append(f"### {t.get('task_id', '?')} — {t.get('phase', '')}{dep_str}")
-            lines.append(f"\n**描述**: {t.get('description', '')}\n")
-            lines.append(f"**创建文件**: {', '.join(t.get('files_to_create', [])) if t.get('files_to_create') else '无'}")
-            lines.append(f"**修改文件**: {', '.join(t.get('files_to_modify', [])) if t.get('files_to_modify') else '无'}")
-            lines.append(f"**关键符号**: {', '.join(t.get('key_symbols', [])) if t.get('key_symbols') else '无'}")
-            lines.append(f"**验收标准**: {t.get('acceptance', 'N/A')}")
-            lines.append("")
-        return "\n".join(lines)
-
-    @staticmethod
-    def _fmt_scan_md(data: dict) -> str:
-        lines = ["# 静态扫描报告\n", data.get("summary", ""), ""]
-        for i in data.get("issues", []):
-            lines.append(f"- [{i.get('severity', '').upper()}] `{i.get('file', '')}:{i.get('line', '')}` — {i.get('rule', '')}: {i.get('message', '')}")
-        if not data.get("issues"):
-            lines.append("未发现问题。")
-        return "\n".join(lines)
-
-    @staticmethod
-    def _fmt_review_md(data: dict) -> str:
-        lines = [f"# 代码评审报告\n\n总评分: {data.get('overall_score', 'N/A')}\n"]
-        for r in data.get("reviews", []):
-            lines.append(f"## {r.get('dimension', '')} ({r.get('level', '')})")
-            lines.append(r.get('comment', ''))
-            lines.append("")
-        must_fix = data.get("must_fix", [])
-        if must_fix:
-            lines.append("## 必须修复\n")
-            for m in must_fix:
-                lines.append(f"- `{m.get('file', '')}`: {m.get('reason', '')}")
-        return "\n".join(lines)
-
-    @staticmethod
-    def _fmt_doc_md(data: dict) -> str:
-        lines = ["# 技术文档\n"]
-        sections = data.get("sections", [data]) if not isinstance(data, dict) else data.get("sections", None)
-        if sections:
-            for s in sections:
-                lines.append(f"## {s.get('title', s.get('heading', ''))}")
-                lines.append(s.get('content', s.get('body', '')))
-                lines.append("")
-        else:
-            for k, v in data.items():
-                if k in ("confidence", "sections"):
-                    continue
-                lines.append(f"## {k}")
-                lines.append(str(v)[:2000])
-                lines.append("")
-        return "\n".join(lines)
-
-    @staticmethod
-    def _fmt_overview_readme(state, version: int = 1, quality_report: str = "") -> str:
-        lines = [
-            f"# {state.task_id} v{version} — 交付物总览",
-            "",
-            f"**原始需求**: {state.requirement}",
-            f"**流水线状态**: {'通过' if state.completed else '中断/异常'}",
-            f"**修复次数**: {state.fix_count}",
-            f"**交付版本**: v{version}",
-            "",
-            "## 产出物清单",
-            "",
-            "| 阶段 | 产出 |",
-            "|------|------|",
-        ]
-        if state.planning_output:
-            lines.append("| 📋 规划 | docs/01_planning.md |")
-        if state.code_dev_output:
-            lines.append("| 💻 代码 | code/*.py |")
-        if state.unit_test_output:
-            lines.append("| 🧪 测试 | tests/*.py |")
-        if state.static_scan_output:
-            lines.append("| 🔍 扫描 | reports/scan_report.md |")
-        if state.code_review_output:
-            lines.append("| 👀 评审 | reports/review_report.md |")
-        if state.doc_gen_output:
-            lines.append("| 📝 文档 | README.md, docs/API.md, docs/ADVANCED.md |")
-        if state.arbitration_report:
-            lines.append("| ⚖️ 仲裁 | reports/arbitration.json |")
-        lines.append("| 📦 依赖 | requirements.txt |")
-        lines.append("| 🔧 工具 | Makefile, Dockerfile |")
-
-        lines.append("")
-        lines.append("## 目录结构")
-        lines.append("```")
-        lines.append(f"{state.task_id}/v{version}/")
-        lines.append("├── README.md")
-        lines.append("├── OVERVIEW.md")
-        lines.append("├── CHANGELOG.md")
-        lines.append("├── requirements.txt")
-        lines.append("├── Makefile")
-        lines.append("├── Dockerfile")
-        lines.append("├── code/")
-        if state.code_dev_output:
-            for f in state.code_dev_output.get("files", []):
-                lines.append(f"│   ├── {f.get('path', 'untitled.py')}")
-        lines.append("├── tests/")
-        if state.unit_test_output:
-            tests = state.unit_test_output.get("tests", [])
-            for t in tests:
-                lines.append(f"│   ├── {t.get('path', 'test_untitled.py')}")
-            lines.append("│   ├── coverage_report.txt")
-        lines.append("├── docs/")
-        if state.planning_output:
-            lines.append("│   ├── 01_planning.md")
-        lines.append("│   ├── API.md")
-        lines.append("│   ├── ADVANCED.md")
-        lines.append("└── reports/")
-        if state.static_scan_output:
-            lines.append("    ├── scan_report.md")
-        if state.code_review_output:
-            lines.append("    ├── review_report.md")
-        lines.append("    ├── arbitration.json")
-        lines.append("    ├── quality_report.md")
-        lines.append("```")
-        if quality_report:
-            lines.append(f"\n{quality_report}")
-        return "\n".join(lines)
-
-    # ── AST extraction helpers ──
-
-    @staticmethod
-    def _extract_imports(code_files: list[dict]) -> list[str]:
-        """AST-parse all code files to extract third-party imports."""
-        third_party = set()
-        stdlib = {"os", "sys", "json", "re", "time", "datetime", "collections", "typing",
-                  "abc", "functools", "itertools", "pathlib", "logging", "hashlib",
-                  "subprocess", "tempfile", "io", "zipfile", "ast", "textwrap", "unittest",
-                  "math", "random", "base64", "copy", "enum", "dataclasses", "asyncio",
-                  "http", "urllib", "xml", "html", "csv", "argparse", "configparser",
-                  "inspect", "operator", "types", "warnings"}
-        for f in code_files:
-            content = f.get("content", "")
-            path = f.get("path", "")
-            if not content:
-                continue
-            try:
-                tree = ast.parse(content)
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            pkg = alias.name.split(".")[0]
-                            if pkg not in stdlib:
-                                third_party.add(pkg)
-                    elif isinstance(node, ast.ImportFrom):
-                        if node.module:
-                            pkg = node.module.split(".")[0]
-                            if pkg not in stdlib:
-                                third_party.add(pkg)
-            except SyntaxError:
-                continue
-        return sorted(third_party)
-
-    @staticmethod
-    def _extract_fastapi_routes(code_files: list[dict]) -> list[dict]:
-        """AST-parse code files to extract FastAPI route decorators."""
-        routes = []
-        http_methods = {"get", "post", "put", "delete", "patch", "options", "head"}
-        for f in code_files:
-            content = f.get("content", "")
-            filepath = f.get("path", "")
-            if not content:
-                continue
-            try:
-                tree = ast.parse(content)
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.AsyncFunctionDef) or isinstance(node, ast.FunctionDef):
-                        for decorator in node.decorator_list:
-                            method, route_path, router_name = AgentOrchestrator._parse_route_decorator(decorator, http_methods)
-                            if method:
-                                routes.append({
-                                    "file": filepath,
-                                    "handler": node.name,
-                                    "method": method.upper(),
-                                    "path": route_path,
-                                    "router": router_name,
-                                })
-            except SyntaxError:
-                continue
-        return routes
-
-    @staticmethod
-    def _parse_route_decorator(decorator: ast.expr, http_methods: set) -> tuple[str | None, str, str]:
-        """Parse a FastAPI route decorator: @app.get('/path'), @router.post('/path'), etc."""
-        method = None
-        route_path = "/"
-        router_name = "app"
-        if isinstance(decorator, ast.Call):
-            if isinstance(decorator.func, ast.Attribute):
-                method = decorator.func.attr if decorator.func.attr in http_methods else None
-                if isinstance(decorator.func.value, ast.Name):
-                    router_name = decorator.func.value.id
-                elif isinstance(decorator.func.value, ast.Attribute):
-                    router_name = decorator.func.value.attr
-                if decorator.args:
-                    first_arg = decorator.args[0]
-                    if isinstance(first_arg, ast.Constant):
-                        route_path = first_arg.value
-        return method, route_path, router_name
-
-    @staticmethod
-    def _extract_pydantic_models(code_files: list[dict]) -> list[dict]:
-        """AST-parse code files to extract Pydantic BaseModel subclasses."""
-        models = []
-        for f in code_files:
-            content = f.get("content", "")
-            filepath = f.get("path", "")
-            if not content:
-                continue
-            try:
-                tree = ast.parse(content)
-                for node in ast.iter_child_nodes(tree):
-                    if isinstance(node, ast.ClassDef):
-                        for base in node.bases:
-                            base_name = None
-                            if isinstance(base, ast.Name):
-                                base_name = base.id
-                            elif isinstance(base, ast.Attribute):
-                                base_name = base.attr
-                            if base_name and base_name.lower() in ("basemodel", "baseconfig"):
-                                fields = []
-                                for item in node.body:
-                                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                                        field_name = item.target.id
-                                        type_str = "Any"
-                                        if isinstance(item.annotation, ast.Name):
-                                            type_str = item.annotation.id
-                                        elif isinstance(item.annotation, ast.Subscript):
-                                            type_str = ast.unparse(item.annotation)
-                                        elif isinstance(item.annotation, ast.Constant):
-                                            type_str = str(item.annotation.value)
-                                        fields.append(f"{field_name}: {type_str}")
-                                models.append({
-                                    "name": node.name,
-                                    "file": filepath,
-                                    "fields": fields if fields else ["(inherited)"],
-                                })
-            except SyntaxError:
-                continue
-        return models
-
-    # ── Runtime manifest generators ──
-
-    @staticmethod
-    def _generate_requirements_txt(imports: list[str]) -> str:
-        """Generate requirements.txt from extracted imports."""
-        # Known package-to-pip-name mappings
-        mapping = {
-            "fastapi": "fastapi>=0.110.0",
-            "uvicorn": "uvicorn[standard]>=0.29.0",
-            "sqlalchemy": "sqlalchemy>=2.0.0",
-            "pydantic": "pydantic>=2.0.0",
-            "httpx": "httpx>=0.27.0",
-            "pytest": "pytest>=8.0.0",
-            "requests": "requests>=2.31.0",
-            "redis": "redis>=5.0.0",
-            "celery": "celery>=5.3.0",
-            "alembic": "alembic>=1.13.0",
-            "jinja2": "jinja2>=3.1.0",
-            "click": "click>=8.1.0",
-            "numpy": "numpy>=1.26.0",
-            "pandas": "pandas>=2.2.0",
-            "pillow": "pillow>=10.0.0",
-            "python-jose": "python-jose[cryptography]>=3.3.0",
-            "passlib": "passlib[bcrypt]>=1.7.4",
-            "bcrypt": "bcrypt>=4.0.0",
-            "starlette": "starlette>=0.37.0",
-            "websockets": "websockets>=12.0",
-            "aiohttp": "aiohttp>=3.9.0",
-            "motor": "motor>=3.3.0",
-            "pymongo": "pymongo>=4.6.0",
-            "psycopg2": "psycopg2-binary>=2.9.0",
-            "asyncpg": "asyncpg>=0.29.0",
-            "aiosqlite": "aiosqlite>=0.20.0",
-        }
-        lines = [
-            "# Auto-generated by CodeAgentFlow",
-            f"# {len(imports)} dependencies extracted from code AST analysis",
-            "",
-        ]
-        for imp in imports:
-            pkg = imp.replace("_", "-").lower()
-            line = mapping.get(imp, mapping.get(pkg, f"{imp}>=0.1.0"))
-            lines.append(line)
-        return "\n".join(lines) + "\n"
-
-    @staticmethod
-    def _generate_makefile(state) -> str:
-        test_files = []
-        if state.unit_test_output:
-            for t in state.unit_test_output.get("tests", []):
-                test_files.append(t.get("path", "test_untitled.py"))
-        test_targets = " ".join(f"code/{p}" for p in test_files) if test_files else "tests/"
-        entry = ""
-        if state.code_dev_output:
-            for f in state.code_dev_output.get("files", []):
-                content = f.get("content", "")
-                if "uvicorn" in content or "app = FastAPI" in content:
-                    entry = f"uvicorn {f.get('path', 'main.py').replace('.py', '')}:app --reload"
-                    break
-        if not entry:
-            entry = "python code/main.py"
-        return f"""# Auto-generated by CodeAgentFlow
-.PHONY: install test run clean
-
-install:
-\tpip install -r requirements.txt
-
-test:
-\tpytest {test_targets} -v
-
-run:
-\t{entry}
-
-clean:
-\tfind . -type d -name __pycache__ -exec rm -rf {{}} + 2>/dev/null || true
-"""
-
-    @staticmethod
-    def _generate_dockerfile(state, imports: list[str]) -> str:
-        has_uvicorn = "fastapi" in imports or "uvicorn" in str(imports)
-        if has_uvicorn:
-            cmd = 'CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]'
-        else:
-            cmd = 'CMD ["python", "main.py"]'
-        return f"""# Auto-generated by CodeAgentFlow
-FROM python:3.12-slim
-
-WORKDIR /app
-COPY code/ /app/code/
-COPY requirements.txt /app/
-
-RUN pip install --no-cache-dir -r requirements.txt
-
-EXPOSE 8000
-{cmd}
-"""
-
-    @staticmethod
-    def _generate_changelog(state) -> str:
-        lines = ["# CHANGELOG", ""]
-        for r in state.correction_history:
-            rec = r if isinstance(r, CorrectionRecord) else CorrectionRecord(**r)
-            lines.append(f"## v{rec.round_index + 1} — {rec.timestamp}")
-            lines.append(f"- **修正内容**: {rec.input_text}")
-            if rec.diff_summary:
-                lines.append(f"- **效果**: {rec.diff_summary}")
-            lines.append("")
-        return "\n".join(lines)
-
-    # ── Document splitting ──
-
-    @staticmethod
-    def _split_doc_sections(doc_output: dict) -> tuple[str, str, str]:
-        """Split LLM output into README, API, and ADVANCED content."""
-        sections = doc_output.get("sections", [])
-        readme = ""
-        api_doc = ""
-        advanced = ""
-        for s in sections:
-            title = s.get("title", s.get("heading", ""))
-            content = s.get("content", s.get("body", ""))
-            if not content:
-                continue
-            if "README" in title.upper() or "readme" in title.lower():
-                readme = content
-            elif "API" in title.upper() or "api" in title.lower() or "接口" in title:
-                api_doc = content
-            elif "ADVANCED" in title.upper() or "advanced" in title.lower() or "高级" in title or "架构" in title:
-                advanced = content
-        # Fallback: if LLM didn't follow the section naming exactly, use position
-        if not readme and not api_doc and not advanced:
-            if len(sections) >= 1:
-                readme = sections[0].get("content", sections[0].get("body", ""))
-            if len(sections) >= 2:
-                api_doc = sections[1].get("content", sections[1].get("body", ""))
-            if len(sections) >= 3:
-                advanced = sections[2].get("content", sections[2].get("body", ""))
-        return readme, api_doc, advanced
-
-    # ── Quality gate ──
-
-    @staticmethod
-    def _quality_gate(doc_output: dict, imports_list: list[str], ast_routes: list[dict], state) -> str:
-        """Score delivery quality across dimensions and return a markdown report."""
-        readme, api, advanced = AgentOrchestrator._split_doc_sections(doc_output)
-        scores = {}
-
-        # Dimension 1: Documentation completeness
-        doc_score = 100
-        if not readme:
-            doc_score -= 30
-        if not api:
-            doc_score -= 25
-        if not advanced:
-            doc_score -= 15
-        if len(readme) < 200:
-            doc_score -= 10
-        if len(api) < 100:
-            doc_score -= 10
-        if len(advanced) < 100:
-            doc_score -= 10
-        scores["文档完整性"] = max(0, doc_score)
-
-        # Dimension 2: API endpoint coverage (hard facts check)
-        api_score = 100
-        if ast_routes:
-            covered = sum(1 for r in ast_routes if r['path'] in api)
-            api_score = max(0, int(covered / len(ast_routes) * 100)) if ast_routes else 100
-        scores["API覆盖度"] = api_score
-
-        # Dimension 3: Dependency accuracy
-        dep_score = 100
-        if imports_list and not doc_output.get("dependencies"):
-            dep_score = 70
-        scores["依赖精度"] = dep_score
-
-        # Dimension 4: Code artifacts
-        code_score = 100
-        if not state.code_dev_output:
-            code_score -= 30
-        if not state.unit_test_output:
-            code_score -= 20
-        if not state.static_scan_output:
-            code_score -= 10
-        scores["产出物完整度"] = max(0, code_score)
-
-        # Dimension 5: Security posture
-        sec_score = 100
-        scan = state.static_scan_output or {}
-        high_count = scan.get("high_severity_count", 0)
-        issues = scan.get("issues", [])
-        if high_count > 0:
-            sec_score = max(0, 100 - high_count * 15)
-        elif issues:
-            sec_score = max(0, 100 - len(issues) * 5)
-        scores["安全态势"] = sec_score
-
-        overall = sum(scores.values()) // len(scores)
-
-        lines = [
-            "# 交付物质量评分",
-            "",
-            f"**综合评分**: {overall}/100",
-            f"**评级**: {'🏆 优秀' if overall >= 85 else '👍 良好' if overall >= 70 else '⚠️ 一般' if overall >= 50 else '🔴 需改进'}",
-            "",
-            "| 维度 | 评分 | 说明 |",
-            "|------|------|------|",
-        ]
-        scan = state.static_scan_output or {}
-        high_count = scan.get("high_severity_count", 0)
-        issues = scan.get("issues", [])
-        dim_notes = {
-            "文档完整性": f"{'✅' if doc_score >= 70 else '⚠️'} README {'已' if readme else '未'}生成, API {'已' if api else '未'}生成",
-            "API覆盖度": f"{'✅' if api_score >= 70 else '⚠️'} AST 提取 {len(ast_routes)} 个端点, 文档覆盖 {api_score}%",
-            "依赖精度": f"{'✅' if dep_score >= 70 else '⚠️'} 提取 {len(imports_list)} 个第三方库",
-            "产出物完整度": f"{'✅' if code_score >= 70 else '⚠️'} 代码/测试/扫描/文档",
-            "安全态势": f"{'✅' if sec_score >= 70 else '⚠️'} 高危: {high_count}, 总问题: {len(issues)}",
-        }
-        for dim, score in scores.items():
-            note = dim_notes.get(dim, "")
-            lines.append(f"| {dim} | {score}/100 | {note} |")
-
-        return "\n".join(lines)
-
     # ── Run ──
 
     async def run(self, task_id: str, requirement: str, config_override: dict | None = None, mock_mode: str = "off") -> GlobalState:
@@ -1706,34 +1427,99 @@ EXPOSE 8000
             current_stage="planning",
         )
         config = {"configurable": {"thread_id": task_id}}
-        async for chunk in graph.astream(initial, config, stream_mode="updates"):
-            for node_name, state_update in chunk.items():
-                if node_name == "__interrupt__":
-                    continue
-                if state_update is None:
-                    continue
-                await event_bus.publish(task_id, {
-                    "event": "node_completed",
-                    "node": node_name,
-                    "current_stage": state_update.get("current_stage", ""),
-                    "node_timings": state_update.get("node_timings", {}),
-                    "agent_confidences": state_update.get("agent_confidences", {}),
-                    "test_results": state_update.get("test_results"),
-                    "correction_active": state_update.get("correction_active", False),
-                    "completed": state_update.get("completed", False),
-                })
-        return self.get_state(task_id)
 
-    async def resume(self, task_id: str, correction_input: str = "", confirmed: bool = False, fix_scope: str = "full") -> GlobalState:
+        episode_id = ""
+        t_start = time.time()
+        if self.episode_store:
+            episode = await self.episode_store.create(
+                task_id=task_id,
+                requirement=requirement,
+                config_snapshot=config_override,
+                mock_mode=mock_mode,
+            )
+            episode_id = episode.episode_id
+
+        try:
+            async for chunk in graph.astream(initial, config, stream_mode="updates"):
+                for node_name, state_update in chunk.items():
+                    if node_name == "__interrupt__":
+                        continue
+                    if state_update is None:
+                        continue
+
+                    if self.episode_store and episode_id:
+                        await self.episode_store.update_stage(episode_id, node_name, state_update)
+
+                    await event_bus.publish(task_id, {
+                        "event": "node_completed",
+                        "node": node_name,
+                        "current_stage": state_update.get("current_stage", ""),
+                        "node_timings": state_update.get("node_timings", {}),
+                        "agent_confidences": state_update.get("agent_confidences", {}),
+                        "test_results": state_update.get("test_results"),
+                        "correction_active": state_update.get("correction_active", False),
+                        "completed": state_update.get("completed", False),
+                    })
+
+            final_state = self.get_state(task_id)
+
+            if self.episode_store and episode_id and final_state:
+                await self.episode_store.mark_delivered(
+                    episode_id=episode_id,
+                    quality_score=final_state.quality_score,
+                    package_version=final_state.package_version,
+                    total_tokens=final_state.token_usage.get("total", 0),
+                    wall_time_ms=int((time.time() - t_start) * 1000),
+                    agent_confidences=final_state.agent_confidences,
+                )
+                if self.semantic_store:
+                    await self.semantic_store.extract_from_episode(episode_id)
+
+            return final_state
+        except Exception as exc:
+            if self.episode_store and episode_id:
+                await self.episode_store.mark_failed(episode_id, str(exc), _classify_error(exc, "orchestrator"))
+            raise
+
+    async def resume(
+        self,
+        task_id: str,
+        correction_input: str = "",
+        confirmed: bool = False,
+        fix_scope: str = "full",
+        fix_type: str = "",
+        target_file: str | None = None,
+        target_line: int | None = None,
+        priority: str = "medium",
+    ) -> GlobalState:
         graph = self.build()
-        current = self.get_state(task_id)
+        current = await self.get_or_recover_state(task_id)
         if current is None:
-            raise RuntimeError(f"No checkpoint found for task {task_id}")
+            raise RuntimeError(f"No checkpoint or episode found for task {task_id}")
+
+        # Check if MemorySaver has a live checkpoint (required for graph resume)
+        if self.get_state(task_id) is None:
+            # Cold start: episode exists but MemorySaver is empty.
+            # We can return the recovered state but cannot resume graph execution.
+            if current.correction_active:
+                logger.warning(
+                    f"Task {task_id}: checkpoint lost (cold restart), cannot resume correction. "
+                    "Re-submit the task to start a new pipeline run."
+                )
+            return current
         config = {"configurable": {"thread_id": task_id}}
         # Pre-parse the instruction so fix_scope routing works correctly
         instr = self._parse_correction_instruction(correction_input)
+        if fix_type:
+            instr.fix_type = FixType(fix_type)
         if fix_scope and fix_scope != "full":
             instr.fix_scope = FixScope(fix_scope)
+        if target_file:
+            instr.target_file = target_file
+        if target_line is not None:
+            instr.target_line = target_line
+        if priority:
+            instr.priority = priority
         graph.update_state(config, {
             "correction_input": correction_input,
             "correction_confirmed": confirmed,
@@ -1741,23 +1527,59 @@ EXPOSE 8000
             "correction_instruction": instr.model_dump(),
             "fix_scope": instr.fix_scope.value,
         })
-        async for chunk in graph.astream(None, config, stream_mode="updates"):
-            for node_name, state_update in chunk.items():
-                if node_name == "__interrupt__":
-                    continue
-                if state_update is None:
-                    continue
-                await event_bus.publish(task_id, {
-                    "event": "node_completed",
-                    "node": node_name,
-                    "current_stage": state_update.get("current_stage", ""),
-                    "node_timings": state_update.get("node_timings", {}),
-                    "agent_confidences": state_update.get("agent_confidences", {}),
-                    "test_results": state_update.get("test_results"),
-                    "correction_active": state_update.get("correction_active", False),
-                    "completed": state_update.get("completed", False),
-                })
-        return self.get_state(task_id)
+
+        t_start = time.time()
+        episode_id = ""
+        if self.episode_store:
+            latest = await self.episode_store.get_latest(task_id)
+            if latest:
+                episode_id = latest.episode_id
+
+        try:
+            async for chunk in graph.astream(None, config, stream_mode="updates"):
+                for node_name, state_update in chunk.items():
+                    if node_name == "__interrupt__":
+                        continue
+                    if state_update is None:
+                        continue
+
+                    if self.episode_store and episode_id:
+                        await self.episode_store.update_stage(episode_id, node_name, state_update)
+
+                    await event_bus.publish(task_id, {
+                        "event": "node_completed",
+                        "node": node_name,
+                        "current_stage": state_update.get("current_stage", ""),
+                        "node_timings": state_update.get("node_timings", {}),
+                        "agent_confidences": state_update.get("agent_confidences", {}),
+                        "test_results": state_update.get("test_results"),
+                        "correction_active": state_update.get("correction_active", False),
+                        "completed": state_update.get("completed", False),
+                    })
+
+            final_state = self.get_state(task_id)
+
+            if self.episode_store and episode_id and final_state:
+                if final_state.completed:
+                    await self.episode_store.mark_delivered(
+                        episode_id=episode_id,
+                        quality_score=final_state.quality_score,
+                        package_version=final_state.package_version,
+                        total_tokens=final_state.token_usage.get("total", 0),
+                        wall_time_ms=int((time.time() - t_start) * 1000),
+                        agent_confidences=final_state.agent_confidences,
+                    )
+                    if self.semantic_store:
+                        await self.semantic_store.extract_from_episode(episode_id)
+                else:
+                    ch = [r.model_dump() if not isinstance(r, dict) else r for r in final_state.correction_history]
+                    await self.episode_store.record_correction(episode_id, ch, {})
+
+            return final_state
+        except Exception as exc:
+            if self.episode_store and episode_id:
+                await self.episode_store.mark_failed(episode_id, str(exc), _classify_error(exc, "orchestrator"))
+            raise
 
     def get_state(self, task_id: str) -> GlobalState | None:
         graph = self.build()
@@ -1767,6 +1589,27 @@ EXPOSE 8000
             return GlobalState(**state.values)
         return None
 
+    async def get_or_recover_state(self, task_id: str) -> GlobalState | None:
+        """Get state from MemorySaver; fall back to episode-based recovery on cold start."""
+        state = self.get_state(task_id)
+        if state is not None:
+            return state
+        return await self._recover_from_episode(task_id)
+
+    async def _recover_from_episode(self, task_id: str) -> GlobalState | None:
+        """Reconstruct GlobalState from the latest persisted episode."""
+        if not self.episode_store:
+            return None
+        try:
+            episode = await self.episode_store.get_latest(task_id)
+            if episode is None:
+                return None
+            state_dict = await self.episode_store.to_state_dict(episode)
+            return GlobalState(**state_dict)
+        except Exception:
+            logger.debug(f"Episode recovery failed for task {task_id}", exc_info=True)
+            return None
+
     def reset(self):
         self.arbitration.clear_history()
         self.trust_scores = {
@@ -1775,3 +1618,4 @@ EXPOSE 8000
         # Never reset _graph or _checkpointer — doing so loses all previous
         # task states. Each pipeline run uses a unique thread_id (task_id)
         # so checkpoints are isolated without needing a fresh MemorySaver.
+

@@ -29,6 +29,9 @@ st.set_page_config(
 
 BACKEND = os.environ.get("BACKEND_URL", "http://localhost:8000")
 POLL_INTERVAL = 1.5
+STATE_SUMMARY_INTERVAL = 1.2
+WS_STALE_AFTER = 4.0
+WS_IDLE_RERUN_INTERVAL = 0.75
 
 # ── Design tokens ───────────────────────────────────────────────────────────
 
@@ -513,6 +516,8 @@ DEFAULTS: dict = {
     "selected_model": "gpt-4o",
     "mock_route": "golden",
     "api_keys": {},
+    "_last_state_poll_ts": 0.0,
+    "_last_full_state_ts": 0.0,
 }
 for k, v in DEFAULTS.items():
     if k not in st.session_state:
@@ -540,6 +545,15 @@ def load_model_registry() -> dict:
         pass
     return {}
 
+
+@st.cache_resource
+def http_session() -> requests.Session:
+    """Reuse TCP connections across Streamlit reruns."""
+    session = requests.Session()
+    session.headers.update({"Connection": "keep-alive"})
+    return session
+
+
 PROVIDER_ICONS = {
     "openai": "🤖", "deepseek": "🐋", "qwen": "☁️",
     "zhipu": "🧠", "moonshot": "🌙", "ollama": "🦙",
@@ -557,14 +571,16 @@ ERROR_LABELS = {
     "AGENT_ERROR": ("⚠️", "Agent 执行异常"),
 }
 
-def api_call(method, path, headers=None, **kwargs) -> tuple[int, dict]:
+def api_call(method, path, headers=None, json_body=None, timeout=None, **kwargs) -> tuple[int, dict]:
     url = f"{BACKEND}{path}"
     try:
+        session = http_session()
+        request_timeout = timeout or (5 if method == "GET" else 15)
         if method == "GET":
-            r = requests.get(url, params=kwargs, timeout=10)
+            r = session.get(url, params=kwargs, headers=headers or {}, timeout=request_timeout)
         else:
             # Backend now responds quickly (pipeline runs in background)
-            r = requests.post(url, params=kwargs, headers=headers or {}, timeout=15)
+            r = session.post(url, params=kwargs, json=json_body, headers=headers or {}, timeout=request_timeout)
         ct = r.headers.get("content-type", "")
         return r.status_code, (r.json() if ct.startswith("application/json") else {})
     except requests.ConnectionError:
@@ -573,6 +589,31 @@ def api_call(method, path, headers=None, **kwargs) -> tuple[int, dict]:
         return 0, {"detail": "Request timed out — backend may be overloaded"}
     except Exception as e:
         return 0, {"detail": str(e)}
+
+
+def _merge_state(base: dict | None, update: dict | None) -> dict:
+    merged = dict(base or {})
+    for key, value in (update or {}).items():
+        if value is not None:
+            merged[key] = value
+    return merged
+
+
+def refresh_live_state(task_id: str, *, force: bool = False, full: bool = False) -> dict:
+    """Refresh task state with throttling; summary is used for fast runtime polling."""
+    now = time.time()
+    last_poll = st.session_state.get("_last_state_poll_ts", 0.0)
+    if not force and not full and now - last_poll < STATE_SUMMARY_INTERVAL:
+        return st.session_state.get("live_state") or {}
+
+    endpoint = f"/api/agent/state/{task_id}" if full else f"/api/agent/state/{task_id}/summary"
+    sc, data = api_call("GET", endpoint, timeout=10 if full else 4)
+    if sc == 200:
+        st.session_state.live_state = _merge_state(st.session_state.get("live_state"), data)
+        st.session_state["_last_state_poll_ts"] = now
+    else:
+        st.session_state.poll_error = data.get("detail", "状态刷新失败")
+    return st.session_state.get("live_state") or {}
 
 
 # ── WebSocket helpers ──────────────────────────────────────────────────────────
@@ -584,7 +625,7 @@ def _ws_target(task_id: str) -> str:
 
 
 def _ws_inject(task_id: str):
-    """Inject a persistent WebSocket listener iframe (survives reruns via fixed key)."""
+    """Inject a WebSocket listener iframe using only Streamlit-compatible html args."""
     components.html(f"""
     <script>
     if (!window.__cf_ws_alive) {{
@@ -610,15 +651,16 @@ def _ws_inject(task_id: str):
         }})();
     }}
     </script>
-    """, height=0, key="cf_ws_listener")
+    """, height=0)
 
 
 def _ws_read() -> dict:
     """Read accumulated WebSocket events from sessionStorage. Returns {{events, ts, status}}."""
     ctr = st.session_state.get("_ws_read_ctr", 0)
     st.session_state["_ws_read_ctr"] = ctr + 1
-    raw = components.html("""
+    html = """
     <script>
+    // force Streamlit to refresh this component body: __CTR__
     var events = sessionStorage.getItem('_cf_ws_ev') || '[]';
     var ts = sessionStorage.getItem('_cf_ws_ts') || '0';
     var status = sessionStorage.getItem('_cf_ws_status') || 'disconnected';
@@ -626,7 +668,8 @@ def _ws_read() -> dict:
     var out = JSON.stringify({e: JSON.parse(events), t: parseInt(ts), s: status});
     window.parent.postMessage({isStreamlitMessage: true, type: 'streamlit:setComponentValue', value: out}, '*');
     </script>
-    """, height=0, key=f"cf_ws_read_{ctr}")
+    """.replace("__CTR__", str(ctr))
+    raw = components.html(html, height=0)
     try:
         return json.loads(raw) if raw and isinstance(raw, str) else {"e": [], "t": 0, "s": "disconnected"}
     except Exception:
@@ -919,6 +962,8 @@ if page == "🚀 任务创建":
                     st.session_state.poll_error = None
                     st.session_state._last_ws_ts = time.time()
                     st.session_state._ws_status = "connecting"
+                    st.session_state._last_state_poll_ts = 0.0
+                    st.session_state._last_full_state_ts = 0.0
                     # If backend already completed (e.g. mock mode), keep result
                     if data.get("completed"):
                         st.session_state.run_result = data
@@ -1038,10 +1083,7 @@ if page == "🚀 任务创建":
 
         st.markdown("---")
 
-        sc, state_data = api_call("GET", f"/api/agent/state/{tid}")
-        if sc == 200:
-            st.session_state.live_state = state_data
-        state = st.session_state.live_state or {}
+        state = refresh_live_state(tid)
         current = state.get("current_stage", "planning")
         hitl_active = state.get("correction_active", False)
 
@@ -1144,14 +1186,12 @@ if page == "🚀 任务创建":
                 st.session_state["_last_ws_ts"] = time.time()
                 st.rerun()
 
-            # Fallback polling when WS is stale
-            if time.time() - st.session_state.get("_last_ws_ts", 0) > 3.0:
-                sc, state_data = api_call("GET", f"/api/agent/state/{tid}")
-                if sc == 200:
-                    st.session_state.live_state = state_data
-                time.sleep(0.5)
+            # Fallback polling when WS is stale; keep it compact to avoid heavy rerenders.
+            if time.time() - st.session_state.get("_last_ws_ts", 0) > WS_STALE_AFTER:
+                refresh_live_state(tid, force=True)
+                time.sleep(POLL_INTERVAL)
             else:
-                time.sleep(0.25)
+                time.sleep(WS_IDLE_RERUN_INTERVAL)
             st.rerun()
 
         # ── Correction section ──
@@ -1285,7 +1325,7 @@ if page == "🚀 任务创建":
             with cb1:
                 if st.button("🔧 提交修正并重新测试", type="primary", disabled=submitted, use_container_width=True):
                     sc2, resume_data = api_call("POST", f"/api/agent/resume/{tid}",
-                        correction_input=human_input, fix_scope=fix_scope)
+                        correction_input=human_input, fix_type=fix_type, fix_scope=fix_scope)
                     if sc2 == 200:
                         st.session_state.correction_submitted = True
                         st.session_state.run_result = resume_data

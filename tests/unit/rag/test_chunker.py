@@ -70,3 +70,58 @@ class TestCodeChunker:
         chunks = chunker.chunk_file("f.py", code, "python")
         ids = {c.chunk_id for c in chunks}
         assert len(ids) == len(chunks)
+
+
+class TestASTBoundaries:
+    def test_ast_finds_function_boundaries(self):
+        from app.rag.chunker import CodeChunker
+        code = "import os\n\ndef foo():\n    return 1\n\nclass Bar:\n    pass\n\ndef baz():\n    return 2\n"
+        boundaries = CodeChunker._ast_boundaries(code)
+        assert boundaries is not None
+        # 0 sentinel + def foo:2 + class Bar:5 + def baz:8 = 4 entries (sorted)
+        assert len(boundaries) == 4
+        assert boundaries[0] == 0  # sentinel
+        assert 2 in boundaries     # def foo (line 3, 0-based)
+        assert 5 in boundaries     # class Bar (line 6, 0-based)
+        assert 8 in boundaries     # def baz (line 9, 0-based)
+
+    def test_ast_async_function(self):
+        from app.rag.chunker import CodeChunker
+        code = "async def fetch():\n    return await get()\n"
+        boundaries = CodeChunker._ast_boundaries(code)
+        assert boundaries is not None
+
+    def test_ast_syntax_error_returns_none(self):
+        from app.rag.chunker import CodeChunker
+        code = "def broken(:\n    pass\n"
+        boundaries = CodeChunker._ast_boundaries(code)
+        assert boundaries is None
+
+    def test_ast_decorator_included(self):
+        from app.rag.chunker import CodeChunker
+        code = "@decorator\ndef foo():\n    return 1\n"
+        boundaries = CodeChunker._ast_boundaries(code)
+        assert boundaries is not None
+        assert 0 in boundaries       # sentinel
+        assert 0 in boundaries       # @decorator line (0-based)
+
+    def test_ast_no_top_level_defs_returns_none(self):
+        from app.rag.chunker import CodeChunker
+        code = "x = 1\ny = 2\n"
+        boundaries = CodeChunker._ast_boundaries(code)
+        assert boundaries is None
+
+    def test_chunker_uses_ast_primary(self):
+        chunker = CodeChunker()
+        code = "import os\n\ndef foo():\n    return 1\n"
+        chunks = chunker.chunk_file("test.py", code, "python")
+        assert len(chunks) >= 1
+        assert any(c.func_name == "foo" for c in chunks)
+
+    def test_chunker_fallback_to_regex_on_syntax_error(self):
+        chunker = CodeChunker()
+        # Syntax error but regex can still find def lines
+        code = "def valid():\n    return 1\n\ndef broken(:\n    pass\n"
+        chunks = chunker.chunk_file("test.py", code, "python")
+        # Regex fallback should find at least the first function
+        assert len(chunks) >= 1

@@ -23,9 +23,10 @@ pydantic>=2.0.0
 pydantic-settings>=2.0.0
 pyyaml>=6.0.0
 
-# Embedding Model
+# Embedding Model (Local provider / Cross-encoder reranker)
 transformers>=4.40.0
 torch>=2.3.0
+sentence-transformers>=3.0.0
 
 # Static Analysis
 ruff>=0.5.0

@@ -26,6 +26,7 @@ def get_db_sessionmaker() -> async_sessionmaker[AsyncSession]:
             pool_size=10,
             max_overflow=20,
             echo=settings.app_env == "development",
+            connect_args={"timeout": 3, "command_timeout": 5} if "postgresql+asyncpg" in settings.database_url else {},
         )
         _sessionmaker = async_sessionmaker(_engine, expire_on_commit=False)
     return _sessionmaker
@@ -77,6 +78,7 @@ def get_orchestrator():
             llm_manager=get_llm_manager(),
             observer=get_observation_logger(),
             context_manager=get_context_manager(),
+            db_session_factory=get_db_sessionmaker(),
         )
     return _orchestrator
 

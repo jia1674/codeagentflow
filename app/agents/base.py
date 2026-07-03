@@ -6,6 +6,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.agents.contracts import validate_agent_output
+from app.agents.prompts import load_prompt
+
 logger = logging.getLogger(__name__)
 
 # ── Prompt templates ──
@@ -1140,9 +1143,19 @@ class AgentOutput:
 class AgentBase:
     """Base class for all agents — provides LLM call + JSON parsing."""
 
-    def __init__(self, role: str, system_prompt: str, llm_manager=None, observer=None):
+    def __init__(
+        self,
+        role: str,
+        system_prompt: str,
+        llm_manager=None,
+        observer=None,
+        prompt_version: str | None = None,
+    ):
+        prompt_template = load_prompt(role, system_prompt, prompt_version)
         self.role = role
-        self.system_prompt = system_prompt
+        self.system_prompt = prompt_template.system_prompt
+        self.prompt_version = prompt_template.version
+        self.prompt_source = prompt_template.source_path
         self.llm = llm_manager
         self.obs = observer
 
@@ -1173,6 +1186,9 @@ class AgentBase:
 
         try:
             parsed = self._extract_json(content)
+            parsed, contract_errors = validate_agent_output(self.role, parsed)
+            if contract_errors:
+                logger.warning("%s contract errors: %s", self.role, "; ".join(contract_errors))
             confidence = float(parsed.get("confidence", 0.7))
         except Exception:
             logger.warning(f"{self.role}: JSON parse failed, using raw text")
@@ -1230,33 +1246,33 @@ class AgentBase:
 
 
 class PlanningAgent(AgentBase):
-    def __init__(self, llm_manager=None, observer=None):
-        super().__init__("planning_agent", PLANNING_SYSTEM, llm_manager, observer)
+    def __init__(self, llm_manager=None, observer=None, prompt_version: str | None = None):
+        super().__init__("planning_agent", PLANNING_SYSTEM, llm_manager, observer, prompt_version)
 
 
 class CodeDevAgent(AgentBase):
-    def __init__(self, llm_manager=None, observer=None):
-        super().__init__("code_dev_agent", CODE_DEV_SYSTEM, llm_manager, observer)
+    def __init__(self, llm_manager=None, observer=None, prompt_version: str | None = None):
+        super().__init__("code_dev_agent", CODE_DEV_SYSTEM, llm_manager, observer, prompt_version)
 
 
 class UnitTestAgent(AgentBase):
-    def __init__(self, llm_manager=None, observer=None):
-        super().__init__("unit_test_agent", UNIT_TEST_SYSTEM, llm_manager, observer)
+    def __init__(self, llm_manager=None, observer=None, prompt_version: str | None = None):
+        super().__init__("unit_test_agent", UNIT_TEST_SYSTEM, llm_manager, observer, prompt_version)
 
 
 class StaticScanAgent(AgentBase):
-    def __init__(self, llm_manager=None, observer=None):
-        super().__init__("static_scan_agent", STATIC_SCAN_SYSTEM, llm_manager, observer)
+    def __init__(self, llm_manager=None, observer=None, prompt_version: str | None = None):
+        super().__init__("static_scan_agent", STATIC_SCAN_SYSTEM, llm_manager, observer, prompt_version)
 
 
 class CodeReviewAgent(AgentBase):
-    def __init__(self, llm_manager=None, observer=None):
-        super().__init__("code_review_agent", CODE_REVIEW_SYSTEM, llm_manager, observer)
+    def __init__(self, llm_manager=None, observer=None, prompt_version: str | None = None):
+        super().__init__("code_review_agent", CODE_REVIEW_SYSTEM, llm_manager, observer, prompt_version)
 
 
 class DocGenAgent(AgentBase):
-    def __init__(self, llm_manager=None, observer=None):
-        super().__init__("doc_gen_agent", DOC_GEN_SYSTEM, llm_manager, observer)
+    def __init__(self, llm_manager=None, observer=None, prompt_version: str | None = None):
+        super().__init__("doc_gen_agent", DOC_GEN_SYSTEM, llm_manager, observer, prompt_version)
 
 
 # ── Agent factory ──
@@ -1272,8 +1288,8 @@ AGENT_CLASSES = {
 }
 
 
-def create_agent(role: str, llm_manager=None, observer=None) -> AgentBase | None:
+def create_agent(role: str, llm_manager=None, observer=None, prompt_version: str | None = None) -> AgentBase | None:
     cls = AGENT_CLASSES.get(role)
     if cls is None:
         return None
-    return cls(llm_manager=llm_manager, observer=observer)
+    return cls(llm_manager=llm_manager, observer=observer, prompt_version=prompt_version)

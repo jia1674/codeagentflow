@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import logging
 import re
@@ -51,7 +52,7 @@ class CodeChunker:
         else:
             return self._chunk_plain(source_file, content, code_type)
 
-    # ── Python chunker: function/class boundaries ──
+    # ── Python chunker: AST primary, regex fallback ──
 
     _FUNC_RE = re.compile(r"^(async\s+def\s+|def\s+|class\s+)", re.MULTILINE)
 
@@ -60,11 +61,9 @@ class CodeChunker:
             return []
         lines = content.split("\n")
 
-        # Find function/class start lines
-        boundaries: list[int] = [0]
-        for i, line in enumerate(lines):
-            if self._FUNC_RE.match(line):
-                boundaries.append(i)
+        boundaries = self._ast_boundaries(content) or self._regex_boundaries(lines)
+        if not boundaries:
+            return []
 
         chunks: list[CodeChunk] = []
         for i, start in enumerate(boundaries):
@@ -84,6 +83,39 @@ class CodeChunker:
         if not chunks and content.strip() and not self._is_empty_or_comment_only(content):
             chunks.append(self._make_chunk(source_file, content, ""))
         return chunks
+
+    @staticmethod
+    def _ast_boundaries(content: str) -> list[int] | None:
+        """Use ast.parse to find exact top-level FunctionDef/ClassDef line boundaries.
+
+        Returns None on SyntaxError or when no structural boundaries are found."""
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            return None
+
+        boundaries: list[int] = [0]
+        has_any = False
+        for node in ast.iter_child_nodes(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                line_no = node.lineno - 1
+                boundaries.append(line_no)
+                has_any = True
+                for decorator in node.decorator_list:
+                    boundaries.append(decorator.lineno - 1)
+
+        if not has_any:
+            return None
+        return sorted(boundaries)
+
+    @staticmethod
+    def _regex_boundaries(lines: list[str]) -> list[int]:
+        """Regex-based boundary detection — fallback when AST parse fails."""
+        boundaries: list[int] = [0]
+        for i, line in enumerate(lines):
+            if CodeChunker._FUNC_RE.match(line):
+                boundaries.append(i)
+        return boundaries
 
     def _extract_func_name(self, block: str) -> str:
         m = re.search(r"^(?:async\s+)?(?:def|class)\s+(\w+)", block, re.MULTILINE)

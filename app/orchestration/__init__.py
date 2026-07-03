@@ -1,4 +1,6 @@
-from app.orchestration.graph import AgentOrchestrator
-from app.orchestration.state import GlobalState
+"""Orchestration package.
 
-__all__ = ["AgentOrchestrator", "GlobalState"]
+Keep package import lightweight; import graph/state modules directly where needed.
+"""
+
+__all__ = []

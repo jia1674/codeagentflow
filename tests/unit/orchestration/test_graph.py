@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import pytest
 
+from app.agents.base import AgentOutput
+from app.delivery.inspectors import extract_imports
+from app.delivery.quality import quality_gate
+from app.delivery.self_check import run_delivery_self_check
 from app.orchestration.graph import (
     NODE_ARBITRATION,
     NODE_CODE_DEV,
@@ -15,6 +19,7 @@ from app.orchestration.graph import (
 )
 from app.orchestration.state import (
     CorrectionInstruction,
+    CorrectionRecord,
     FixScope,
     FixType,
     GlobalState,
@@ -173,6 +178,42 @@ class TestAgentOrchestrator:
         result = orch._route_correction(state)
         assert result == "to_unit_test"
 
+    def test_routing_security_goes_to_static_scan(self, orch):
+        state = GlobalState(
+            correction_confirmed=False,
+            fix_scope=FixScope.FULL,
+            correction_instruction=CorrectionInstruction(fix_type=FixType.SECURITY),
+        )
+        result = orch._route_correction(state)
+        assert result == "to_static_scan"
+
+    def test_routing_logic_goes_to_code_dev(self, orch):
+        state = GlobalState(
+            correction_confirmed=False,
+            fix_scope=FixScope.FULL,
+            correction_instruction=CorrectionInstruction(fix_type=FixType.LOGIC),
+        )
+        result = orch._route_correction(state)
+        assert result == "to_code_dev"
+
+    def test_routing_style_goes_to_code_review(self, orch):
+        state = GlobalState(
+            correction_confirmed=False,
+            fix_scope=FixScope.FULL,
+            correction_instruction=CorrectionInstruction(fix_type=FixType.STYLE),
+        )
+        result = orch._route_correction(state)
+        assert result == "to_code_review"
+
+    def test_routing_test_only_overrides_fix_type(self, orch):
+        state = GlobalState(
+            correction_confirmed=False,
+            fix_scope=FixScope.TEST_ONLY,
+            correction_instruction=CorrectionInstruction(fix_type=FixType.LOGIC),
+        )
+        result = orch._route_correction(state)
+        assert result == "to_unit_test"
+
     def test_parse_correction_instruction_security_keyword(self, orch):
         instr = orch._parse_correction_instruction("修复 SQL 注入漏洞，添加参数校验")
         assert instr.fix_type == FixType.SECURITY
@@ -197,6 +238,21 @@ class TestAgentOrchestrator:
         assert instr.instruction == "fix loop condition"
         assert instr.priority == "high"
 
+    def test_resolve_correction_instruction_preserves_explicit_fields(self, orch):
+        state = GlobalState(
+            correction_input="补充说明",
+            correction_instruction=CorrectionInstruction(
+                fix_type=FixType.STYLE,
+                instruction="explicit style fix",
+                priority="high",
+            ),
+            fix_scope=FixScope.DOC_ONLY,
+        )
+        instr = orch._resolve_correction_instruction(state)
+        assert instr.fix_type == FixType.STYLE
+        assert instr.fix_scope == FixScope.DOC_ONLY
+        assert instr.priority == "high"
+
     def test_format_correction_note_targeted(self, orch):
         instr = CorrectionInstruction(fix_type=FixType.SECURITY, instruction="修复注入漏洞")
         state = GlobalState(
@@ -207,6 +263,8 @@ class TestAgentOrchestrator:
         note_scan = orch._format_correction_note(state, "static_scan_agent")
         assert "修正指令" in note_scan
         assert "修复注入漏洞" in note_scan
+        assert "失败证据" in note_scan
+        assert "修改边界" in note_scan
         note_test = orch._format_correction_note(state, "unit_test_agent")
         assert note_test == ""
 
@@ -220,6 +278,53 @@ class TestAgentOrchestrator:
         note = orch._format_correction_note(state, "unit_test_agent")
         assert "修正指令" in note
         assert "全面修复" in note
+
+    def test_format_correction_note_includes_structured_evidence(self, orch):
+        instr = CorrectionInstruction(fix_type=FixType.LOGIC, instruction="修复登录失败")
+        state = GlobalState(
+            correction_input="修复登录失败",
+            correction_instruction=instr,
+            test_results={"passed": 2, "failed": 1, "errors": 0, "total": 3, "failures": ["AssertionError: token missing"]},
+            code_review_output={"must_fix": [{"file": "backend/auth.py", "line": 42, "level": "high", "reason": "未校验 token"}]},
+            arbitration_report={"level": "mild", "next_action": "fix_once", "total_severity": 0.4, "suggested_fix": "修复 token 校验"},
+            correction_history=[
+                CorrectionRecord(round_index=0, input_text="上一轮修复", diff_summary="代码文件未变化"),
+            ],
+        )
+        note = orch._format_correction_note(state, "code_dev_agent")
+        assert "pytest 失败" in note
+        assert "评审必改" in note
+        assert "仲裁建议" in note
+        assert "上一轮修复" in note
+        assert "files=[{path, content}]" in note
+
+    def test_force_hitl_for_stalled_correction(self, orch):
+        from app.agents.arbitration import ConflictReport
+
+        report = ConflictReport(task_id="t1")
+        orch._force_hitl_for_stalled_correction(report)
+        assert report.next_action == "hitl"
+        assert report.level == "heavy"
+        assert report.total_severity >= 0.9
+        assert report.conflicts[0].type == "deadlock"
+
+    def test_correction_evidence_prioritizes_tests_and_contract_errors(self, orch):
+        state = GlobalState(
+            correction_input="修复失败",
+            correction_instruction=CorrectionInstruction(fix_type=FixType.LOGIC),
+            test_results={"passed": 0, "failed": 1, "errors": 0, "total": 1, "failures": ["assert status == 200"]},
+            code_dev_output={"contract_errors": ["files: Field required"]},
+            static_scan_output={"issues": [{"severity": "critical", "rule": "S101", "file": "x.py", "line": 1, "message": "eval"}]},
+            code_review_output={"must_fix": [{"file": "x.py", "line": 2, "level": "high", "reason": "bad"}]},
+            arbitration_report={"suggested_fix": "修复 x.py"},
+        )
+        note = orch._format_correction_note(state, "code_dev_agent")
+        test_idx = note.index("pytest 失败")
+        contract_idx = note.index("契约错误")
+        scan_idx = note.index("扫描[critical")
+        review_idx = note.index("评审必改")
+        arbitration_idx = note.index("仲裁建议")
+        assert test_idx < contract_idx < scan_idx < review_idx < arbitration_idx
 
     def test_take_snapshot_captures_state(self, orch):
         state = GlobalState(
@@ -324,6 +429,56 @@ class TestAgentOrchestrator:
         assert "Found 3 issues" in text
         assert "eval" in text
 
+    def test_extract_imports_ignores_local_packages(self, orch):
+        imports = extract_imports([
+            {"path": "app/services/user.py", "content": "from app.models.user import User\nimport fastapi\n"},
+            {"path": "app/models/user.py", "content": "class User:\n    pass\n"},
+        ])
+        assert imports == ["fastapi"]
+
+    def test_delivery_self_check_passes_for_valid_artifacts(self, orch):
+        code_files = [
+            {"path": "app/__init__.py", "content": ""},
+            {"path": "app/math_utils.py", "content": "def add(a, b):\n    return a + b\n"},
+        ]
+        test_files = [
+            {"path": "tests/test_math_utils.py", "content": "from app.math_utils import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n"},
+        ]
+        result = run_delivery_self_check(code_files, test_files, [])
+        assert result["status"] == "passed"
+        assert result["import_check"]["passed"] is True
+        assert result["pytest_collect"]["passed"] is True
+        assert result["pytest_collect"]["collected"] == 1
+
+    def test_delivery_self_check_fails_on_import_error(self, orch):
+        code_files = [
+            {"path": "app/broken.py", "content": "import missing_delivery_dependency\n\nVALUE = 1\n"},
+        ]
+        result = run_delivery_self_check(code_files, [], ["missing_delivery_dependency"])
+        assert result["status"] == "failed"
+        assert result["import_check"]["passed"] is False
+        assert any("missing_delivery_dependency" in issue for issue in result["issues"])
+
+    def test_quality_gate_includes_delivery_self_check(self, orch):
+        state = GlobalState(
+            code_dev_output={"files": [{"path": "app/main.py", "content": "def main(): pass"}]},
+            unit_test_output={"tests": [{"path": "tests/test_main.py", "content": "def test_main(): pass"}]},
+            static_scan_output={"issues": []},
+        )
+        report, score = quality_gate(
+            {"sections": [
+                {"title": "README", "content": "x" * 220},
+                {"title": "API", "content": "y" * 120},
+                {"title": "ADVANCED", "content": "z" * 120},
+            ]},
+            [],
+            [],
+            state,
+            {"status": "failed", "issues": ["import failed"]},
+        )
+        assert "交付自检" in report
+        assert score < 100
+
     def test_get_state_no_checkpoint(self, orch):
         state = orch.get_state("nonexistent")
         assert state is None
@@ -334,3 +489,52 @@ class TestAgentOrchestrator:
         state = GlobalState(task_id="t1", requirement="Build API")
         prompt = await orch._build_prompt(state, "planning_agent")
         assert "Build API" in prompt
+
+    @pytest.mark.asyncio
+    async def test_execute_agent_retries_on_self_check_failure(self, orch):
+        class FlakyAgent:
+            role = "code_dev_agent"
+
+            def __init__(self):
+                self.prompts = []
+
+            async def execute(self, task_id, task_requirement, prompt):
+                self.prompts.append(prompt)
+                if len(self.prompts) == 1:
+                    return AgentOutput(
+                        agent_role=self.role,
+                        output_content={},
+                        confidence=0.7,
+                        raw_json={"files": [{"path": "app/main.py", "content": "def add(a: int, b: int) -> int:\n    raise NotImplementedError\n"}]},
+                    )
+                return AgentOutput(
+                    agent_role=self.role,
+                    output_content={},
+                    confidence=0.9,
+                    raw_json={"files": [{"path": "app/main.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}]},
+                )
+
+        agent = FlakyAgent()
+        output = await orch._execute_agent_with_retry(agent, "t1", "Build API", "base prompt", "code_dev", max_retries=2)
+        assert output.raw_json["files"][0]["path"] == "app/main.py"
+        assert len(agent.prompts) == 2
+        assert "Agent 输出自检反馈" in agent.prompts[1]
+        assert "占位实现" in agent.prompts[1]
+
+    @pytest.mark.asyncio
+    async def test_get_or_recover_state_no_checkpoint_no_episode(self, orch):
+        """Without MemorySaver or episode store, returns None."""
+        state = await orch.get_or_recover_state("nonexistent")
+        assert state is None
+
+    @pytest.mark.asyncio
+    async def test_recover_from_episode_no_store(self, orch):
+        """Without an episode store, recovery returns None."""
+        result = await orch._recover_from_episode("any_task")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_resume_no_checkpoint_no_episode(self, orch):
+        """Without MemorySaver or episode, resume raises RuntimeError."""
+        with pytest.raises(RuntimeError, match="No checkpoint or episode found"):
+            await orch.resume("nonexistent_task", correction_input="fix", confirmed=False)
