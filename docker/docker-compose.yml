@@ -4,9 +4,9 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     environment:
-      POSTGRES_USER: codeagent
-      POSTGRES_PASSWORD: codeagent
-      POSTGRES_DB: codeagent_db
+      POSTGRES_USER: ${DB_USER:-codeagent}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-codeagent}
+      POSTGRES_DB: ${DB_NAME:-codeagent_db}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:

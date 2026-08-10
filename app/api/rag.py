@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, Query, UploadFile
@@ -7,6 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import get_db, get_llm_manager
+from app.core.exceptions import RAGIndexError, RAGRetrievalError
 from app.rag.chunker import CodeChunker
 from app.rag.indexer import RAGIndexer
 from app.rag.retriever import RAGRetriever
@@ -21,19 +23,15 @@ class ChunkUploadRequest(BaseModel):
     code_type: str = Field(default="python")
 
 
-class SearchRequest(BaseModel):
-    query: str = Field(...)
-    top_n: int = Field(default=4)
-
-
 @router.post("/upload")
 async def upload_doc(
     req: ChunkUploadRequest,
     db: AsyncSession = Depends(get_db),
 ):
     chunker = CodeChunker()
-    indexer = RAGIndexer()
-    chunks = chunker.chunk_file(req.source_file, req.content, req.code_type)
+    indexer = RAGIndexer()  # reuses shared embedding provider
+    # ast.parse() is CPU-intensive — run in thread to avoid blocking the event loop
+    chunks = await asyncio.to_thread(chunker.chunk_file, req.source_file, req.content, req.code_type)
     chunk_dicts = [c.to_dict() for c in chunks]
     try:
         chunk_ids = await indexer.index_chunks(chunk_dicts, db)
@@ -41,7 +39,7 @@ async def upload_doc(
     except Exception as e:
         await db.rollback()
         logger.exception("RAG upload failed")
-        return {"code": 4001, "msg": str(e), "data": None}
+        raise RAGIndexError(str(e))
 
     return {
         "code": 0,
@@ -65,7 +63,7 @@ async def search(
         results = await retriever.search(query, db, top_k=top_n)
     except Exception as e:
         logger.exception("RAG search failed")
-        return {"code": 4001, "msg": str(e), "data": {"chunks": []}}
+        raise RAGRetrievalError(str(e))
 
     return {
         "code": 0,

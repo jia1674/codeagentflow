@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import threading
 import time
 from typing import Callable
 
@@ -18,23 +19,28 @@ class ObservationLogger:
     """
 
     _instance: ObservationLogger | None = None
+    _instance_lock = threading.Lock()
 
     def __init__(self, buffer_size: int = 1000):
         self._queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=buffer_size)
         self._consumer_task: asyncio.Task | None = None
         self._db_session_factory: Callable | None = None
+        self._dropped_count: int = 0
 
     @classmethod
     def get_instance(cls) -> ObservationLogger:
         if cls._instance is None:
-            cls._instance = cls()
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = cls()
         return cls._instance
 
     @classmethod
     def reset_instance(cls):
-        if cls._instance and cls._instance._consumer_task:
-            cls._instance._consumer_task.cancel()
-        cls._instance = None
+        with cls._instance_lock:
+            if cls._instance and cls._instance._consumer_task:
+                cls._instance._consumer_task.cancel()
+            cls._instance = None
 
     def set_db_factory(self, factory: Callable):
         self._db_session_factory = factory
@@ -55,6 +61,7 @@ class ObservationLogger:
     async def _consume(self):
         """Background consumer — drains the queue and writes to DB."""
         while True:
+            record = None
             try:
                 record = await asyncio.wait_for(self._queue.get(), timeout=5.0)
                 await self._persist(record)
@@ -64,13 +71,17 @@ class ObservationLogger:
             except asyncio.CancelledError:
                 return
             except Exception:
-                pass
+                logger.error(
+                    "Failed to persist observation log record",
+                    extra={"record_preview": str(record)[:500]},
+                    exc_info=True,
+                )
 
     async def _persist(self, record: dict):
         if self._db_session_factory is None:
             return
         if "metadata" in record:
-            record["extra_data"] = record.pop("metadata")
+            record["log_extra"] = record.pop("metadata")
         try:
             async with self._db_session_factory() as session:
                 log_entry = ObservationLog(**record)
@@ -80,10 +91,23 @@ class ObservationLogger:
             logger.debug(f"Failed to persist observation log: {exc}")
 
     def _enqueue(self, record: dict):
+        # Lazy-start the consumer task if it hasn't been started or crashed.
+        # Only starts when an event loop is running (no-op in sync test contexts).
+        if self._consumer_task is None or self._consumer_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+                self._consumer_task = loop.create_task(self._consume())
+            except RuntimeError:
+                pass  # No running loop — consumer can't auto-start
         try:
             self._queue.put_nowait(record)
         except asyncio.QueueFull:
-            pass
+            self._dropped_count += 1
+            if self._dropped_count % 100 == 1:
+                logger.warning(
+                    "Observation queue full — dropped %d records so far",
+                    self._dropped_count,
+                )
 
     # ── Dimension 1: Task ──
 
@@ -161,14 +185,29 @@ class ObservationLogger:
         self,
         task_id: str,
         agent_role: str,
-        status: str,
+        status: str = "completed",
         input_tokens: int = 0,
         output_tokens: int = 0,
         duration_ms: int = 0,
         fuse_status: str | None = None,
         extra: dict | None = None,
+        prompt: str | None = None,
+        output: str | None = None,
     ):
         level = "ERROR" if status == "failed" else "INFO"
+        metadata: dict = {
+            "dimension": "agent",
+            "status": status,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "duration_ms": duration_ms,
+            "fuse_status": fuse_status,
+            **(extra or {}),
+        }
+        if prompt is not None:
+            metadata["prompt_len"] = len(prompt)
+        if output is not None:
+            metadata["output_len"] = len(output)
         self._enqueue({
             "task_id": task_id,
             "snapshot_id": extra.get("snapshot_id") if extra else None,
@@ -177,15 +216,7 @@ class ObservationLogger:
             "tool_name": None,
             "level": level,
             "message": f"Agent {agent_role} {status} ({duration_ms}ms, {input_tokens}+{output_tokens} tokens)",
-            "metadata": {
-                "dimension": "agent",
-                "status": status,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "duration_ms": duration_ms,
-                "fuse_status": fuse_status,
-                **(extra or {}),
-            },
+            "metadata": metadata,
         })
 
     # ── Dimension 4: MCP Tool ──
@@ -320,6 +351,77 @@ class ObservationLogger:
                 "dimension": "harness",
                 "event": "permission_block",
                 "reason": reason,
+            },
+        })
+
+    # ── Phase 4: Sandbox execution & batch progress ──
+
+    def log_sandbox_execution(
+        self,
+        task_id: str,
+        tool_name: str,
+        passed: int,
+        failed: int,
+        errors: int,
+        duration_ms: float,
+        peak_memory_mb: float = 0.0,
+        blocked: bool = False,
+        coverage_line_rate: float | None = None,
+        coverage_branch_rate: float | None = None,
+    ):
+        """Log a sandbox execution event with resource metrics."""
+        all_passed = failed == 0 and errors == 0 and passed > 0
+        self._enqueue({
+            "task_id": task_id,
+            "snapshot_id": None,
+            "batch_id": None,
+            "agent_role": "unit_test_agent",
+            "tool_name": tool_name,
+            "level": "WARNING" if blocked else ("ERROR" if not all_passed else "INFO"),
+            "message": (
+                f"Sandbox {tool_name}: {passed}P/{failed}F/{errors}E "
+                f"in {duration_ms:.0f}ms (peak {peak_memory_mb:.1f}MB)"
+                + (" [BLOCKED]" if blocked else "")
+            ),
+            "metadata": {
+                "dimension": "harness",
+                "event": "sandbox_execution",
+                "passed": passed,
+                "failed": failed,
+                "errors": errors,
+                "duration_ms": duration_ms,
+                "peak_memory_mb": peak_memory_mb,
+                "blocked": blocked,
+                "coverage_line_rate": coverage_line_rate,
+                "coverage_branch_rate": coverage_branch_rate,
+            },
+        })
+
+    def log_batch_progress(
+        self,
+        batch_id: str,
+        completed: int,
+        total: int,
+        pass_rate: float = 0.0,
+    ):
+        """Log batch execution progress."""
+        self._enqueue({
+            "task_id": None,
+            "snapshot_id": None,
+            "batch_id": batch_id,
+            "agent_role": None,
+            "tool_name": None,
+            "level": "INFO",
+            "message": (
+                f"Batch {batch_id}: {completed}/{total} completed "
+                f"({pass_rate:.1%} pass rate)"
+            ),
+            "metadata": {
+                "dimension": "harness",
+                "event": "batch_progress",
+                "completed": completed,
+                "total": total,
+                "pass_rate": pass_rate,
             },
         })
 

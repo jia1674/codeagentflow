@@ -1,15 +1,9 @@
 from __future__ import annotations
 
 from app.agents.base import (
-    AGENT_CLASSES,
+    _ROLE_SYSTEM_PROMPTS,
     AgentBase,
     AgentOutput,
-    CodeDevAgent,
-    CodeReviewAgent,
-    DocGenAgent,
-    PlanningAgent,
-    StaticScanAgent,
-    UnitTestAgent,
     create_agent,
 )
 from app.agents.contracts import validate_agent_output
@@ -67,30 +61,38 @@ class TestAgentBase:
 
 
 class TestAgentSubclasses:
+    """Agent instances are now created via the unified factory."""
+
     def test_planning_agent_system_prompt(self):
-        a = PlanningAgent()
+        a = create_agent("planning_agent")
+        assert a is not None
         assert a.prompt_version == "v1"
         assert "sub_tasks" in a.system_prompt
         assert a.role == "planning_agent"
 
     def test_code_dev_agent_role(self):
-        a = CodeDevAgent()
+        a = create_agent("code_dev_agent")
+        assert a is not None
         assert a.role == "code_dev_agent"
 
     def test_unit_test_agent_role(self):
-        a = UnitTestAgent()
+        a = create_agent("unit_test_agent")
+        assert a is not None
         assert a.role == "unit_test_agent"
 
     def test_static_scan_agent_role(self):
-        a = StaticScanAgent()
+        a = create_agent("static_scan_agent")
+        assert a is not None
         assert a.role == "static_scan_agent"
 
     def test_code_review_agent_role(self):
-        a = CodeReviewAgent()
+        a = create_agent("code_review_agent")
+        assert a is not None
         assert a.role == "code_review_agent"
 
     def test_doc_gen_agent_role(self):
-        a = DocGenAgent()
+        a = create_agent("doc_gen_agent")
+        assert a is not None
         assert a.role == "doc_gen_agent"
 
 
@@ -99,24 +101,32 @@ class TestAgentFactory:
         for role in [
             "planning_agent", "code_dev_agent", "unit_test_agent",
             "static_scan_agent", "code_review_agent", "doc_gen_agent",
+            "arbitration_agent",
         ]:
             agent = create_agent(role)
-            assert agent is not None
+            assert agent is not None, f"create_agent({role!r}) returned None"
             assert agent.role == role
+            assert agent.system_prompt, f"{role} has no system prompt"
 
-    def test_create_arbitration_returns_none(self):
-        assert create_agent("arbitration_agent") is None
+    def test_create_arbitration_is_arbitration_agent(self):
+        """create_agent returns ArbitrationAgent for the arbitration_agent role."""
+        agent = create_agent("arbitration_agent")
+        assert agent is not None
+        assert agent.role == "arbitration_agent"
+        assert hasattr(agent, "arbitrate"), (
+            "create_agent returns ArbitrationAgent with full arbitrate/record_arbitration_result API"
+        )
 
     def test_create_unknown_returns_none(self):
         assert create_agent("nonexistent") is None
 
     def test_agent_classes_registry_completeness(self):
         expected = {
+            "clarify_agent",
             "planning_agent", "code_dev_agent", "unit_test_agent",
             "static_scan_agent", "code_review_agent", "doc_gen_agent",
-            "arbitration_agent",
         }
-        assert set(AGENT_CLASSES) == expected
+        assert set(_ROLE_SYSTEM_PROMPTS) == expected
 
 
 class TestPromptVersioning:

@@ -102,6 +102,31 @@ def infer_fix_type(state: Any) -> FixType:
 
     test_results = getattr(state, "test_results", None) or {}
     if test_results.get("failed") or test_results.get("errors"):
+        # ── Phase 5: infer fix_type from structured failure data ──
+        failures: list[dict] = test_results.get("failures", [])
+        if failures:
+            error_types: dict[str, int] = {}
+            for f in failures:
+                if not isinstance(f, dict):
+                    continue
+                et = f.get("error_type", "unknown")
+                error_types[et] = error_types.get(et, 0) + 1
+
+            total = sum(error_types.values())
+            if total > 0:
+                dominant = max(error_types, key=error_types.get)
+                ratio = error_types[dominant] / total
+
+                if dominant == "AssertionError" and ratio >= 0.5:
+                    return FixType.LOGIC
+                elif dominant in ("ImportError", "ModuleNotFoundError"):
+                    return FixType.LOGIC  # missing imports = logic error in generated code
+                elif dominant in ("SyntaxError", "IndentationError"):
+                    return FixType.GENERAL  # let agent self-heal syntax issues
+                elif dominant in ("AttributeError", "TypeError", "NameError"):
+                    return FixType.LOGIC  # runtime type/name errors
+                else:
+                    return FixType.LOGIC  # default for any test failure
         return FixType.LOGIC
 
     scan = getattr(state, "static_scan_output", None) or {}

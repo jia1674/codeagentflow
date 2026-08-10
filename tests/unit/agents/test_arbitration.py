@@ -39,13 +39,28 @@ class TestTrustScore:
         assert ts.total_executions == 1
 
     def test_effective_trust_decay(self):
+        """Time-based decay: recent failures hurt more than old ones."""
+        import time as _time
+
         ts = TrustScore("code_dev_agent")
-        assert ts.effective_trust() == 0.65
-        # simulate many executions to trigger decay
+        assert ts.effective_trust() == 0.65  # initial trust from config
+
+        # All-success history — no failures → full trust, no time decay
         for _ in range(10):
             ts.record_result(True)
-        assert ts.decay_factor < 1.0
-        assert ts.effective_trust() < ts.recent_success_rate
+        assert ts.effective_trust() > 0.9  # near 1.0
+
+        # Record a failure "6 hours ago" — significant penalty
+        ts.record_result(False)
+        ts.last_failure_time = _time.time() - 3600 * 6
+        recent_decayed = ts.effective_trust()
+        assert recent_decayed < ts.recent_success_rate  # penalty applied
+
+        # Same agent with a failure "14 days ago" — penalty nearly gone
+        ts.last_failure_time = _time.time() - 86400 * 14
+        old_decayed = ts.effective_trust()
+        assert old_decayed > recent_decayed  # older failure hurts less
+        assert old_decayed >= ts.recent_success_rate * 0.95  # near full recovery
 
     def test_recent_success_rate_bounded(self):
         ts = TrustScore("code_dev_agent")

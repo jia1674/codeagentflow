@@ -8,6 +8,7 @@ from sqlalchemy import desc, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import get_settings
+from app.memory._degradable import DegradableStore
 from app.models.semantic_memory import SemanticMemory
 
 logger = logging.getLogger(__name__)
@@ -15,28 +16,18 @@ logger = logging.getLogger(__name__)
 SOURCE_TYPES = ("code", "pattern", "error_fix", "architecture")
 
 
-class SemanticStore:
+class SemanticStore(DegradableStore):
     """L3 Semantic Memory — cross-task knowledge extracted & indexed from episodes.
 
-    All methods degrade gracefully when the database is unreachable.
+    All methods degrade gracefully when the database is unreachable
+    via the inherited :class:`DegradableStore` retry-with-cooldown pattern.
     Embeddings are generated via the same provider configured for RAG.
     """
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession] | None = None):
-        self._session_factory = session_factory
-        self._db_ok = True
+        super().__init__(session_factory)
         self._episode_store = None
         self._embedder = None  # lazy-loaded
-
-    async def _db(self):
-        if not self._session_factory or not self._db_ok:
-            return None
-        try:
-            return self._session_factory()
-        except Exception:
-            self._db_ok = False
-            logger.warning("SemanticStore: database unavailable, operating in degraded mode")
-            return None
 
     @property
     def embedder(self):
@@ -48,6 +39,15 @@ class SemanticStore:
                 logger.warning("SemanticStore: embedding provider unavailable, using metadata-only search")
                 self._embedder = False  # sentinel: tried and failed
         return self._embedder if self._embedder is not False else None
+
+    async def close(self):
+        """Close the embedding provider's HTTP client (if any)."""
+        if self._embedder is not None and self._embedder is not False:
+            if hasattr(self._embedder, "close"):
+                try:
+                    await self._embedder.close()
+                except Exception:
+                    logger.warning("SemanticStore: failed to close embedding provider", exc_info=True)
 
     @property
     def episode_store(self):
@@ -127,7 +127,7 @@ class SemanticStore:
             async with db_ctx as db:
                 count = 0
                 for i, m in enumerate(memories):
-                    mid = hashlib.sha256(m["content"][:200].encode()).hexdigest()[:24]
+                    mid = hashlib.sha256(m["content"].encode()).hexdigest()[:24]
 
                     existing = await db.get(SemanticMemory, mid)
                     if existing:
@@ -186,7 +186,7 @@ class SemanticStore:
                         vecs = await emb.embed([query])
                         query_vec = vecs[0] if vecs else None
                     except Exception:
-                        logger.debug("SemanticStore: query embedding failed, falling back to metadata search")
+                        logger.warning("SemanticStore: query embedding failed, falling back to metadata search")
 
                 if query_vec is not None:
                     # pgvector cosine distance: <=> returns distance, 1-distance = similarity
@@ -217,7 +217,7 @@ class SemanticStore:
                             await db.commit()
                             return results
                     except Exception:
-                        logger.debug("SemanticStore: vector search failed, falling back to metadata search", exc_info=True)
+                        logger.warning("SemanticStore: vector search failed, falling back to metadata search", exc_info=True)
 
                 # Fallback: metadata-only search ordered by reuse_count
                 stmt = (

@@ -1,9 +1,19 @@
+"""Agent output self-check — rule-based validators + optional LLM-as-Judge sampling."""
+
 from __future__ import annotations
 
 import ast
+import logging
+import random
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Sampling rate for LLM semantic check (0.0–1.0).
+# 0.20 = 20% of passed rule-based checks also get a semantic review.
+_LLM_SEMANTIC_SAMPLE_RATE: float = 0.20
 
 
 @dataclass
@@ -26,7 +36,11 @@ class AgentSelfCheckResult:
 
 
 def check_agent_output(role: str, payload: Any) -> AgentSelfCheckResult:
-    """Run role-specific output checks after schema normalization."""
+    """Run role-specific output checks after schema normalization.
+
+    Uses the unified ``AgentDescriptor`` registry so the self-checker is
+    guaranteed to match the role's system prompt and output schema.
+    """
     issues: list[str] = []
 
     if not isinstance(payload, dict) or payload == {}:
@@ -36,15 +50,128 @@ def check_agent_output(role: str, payload: Any) -> AgentSelfCheckResult:
     if contract_errors:
         issues.extend(f"输出契约错误：{err}" for err in contract_errors[:5])
 
-    checker = ROLE_CHECKERS.get(role)
-    if checker:
-        issues.extend(checker(payload))
+    from app.agents.registry import get_agent_registry
+    desc = get_agent_registry().get(role)
+    if desc is not None and desc.self_checker is not None:
+        issues.extend(desc.self_checker(payload))
 
     return AgentSelfCheckResult(
         passed=not issues,
         retryable=bool(issues),
         issues=issues,
     )
+
+
+# ── LLM-as-Judge: semantic sampling for rule-check-passed outputs ──
+
+# Compact semantic-check prompts per role.  These are designed to fit in
+# ~200 tokens so the check is cheap enough for 20% sampling.
+_SEMANTIC_CHECK_PROMPTS: dict[str, str] = {
+    "code_dev_agent": (
+        "You are a code review assistant. Look at this agent output and answer "
+        "YES or NO: does the code plausibly implement the requested functionality? "
+        "Answer with ONLY 'YES' or 'NO' followed by a one-sentence reason.\n\n"
+    ),
+    "planning_agent": (
+        "You are a planning reviewer. Look at this task plan and answer YES or NO: "
+        "are the sub-tasks logically ordered and complete? "
+        "Answer with ONLY 'YES' or 'NO' followed by a one-sentence reason.\n\n"
+    ),
+    "unit_test_agent": (
+        "You are a test reviewer. Look at these test cases and answer YES or NO: "
+        "do they actually test meaningful behavior (not just assert True)? "
+        "Answer with ONLY 'YES' or 'NO' followed by a one-sentence reason.\n\n"
+    ),
+    "static_scan_agent": (
+        "You are a security reviewer. Look at this scan report and answer YES or NO: "
+        "are the reported issues plausible (not false positives)? "
+        "Answer with ONLY 'YES' or 'NO' followed by a one-sentence reason.\n\n"
+    ),
+    "code_review_agent": (
+        "You are a review auditor. Look at this code review and answer YES or NO: "
+        "are the findings specific and actionable (not vague)? "
+        "Answer with ONLY 'YES' or 'NO' followed by a one-sentence reason.\n\n"
+    ),
+}
+
+_DEFAULT_SEMANTIC_PROMPT = (
+    "You are a quality auditor. Look at this agent output and answer YES or NO: "
+    "does it look semantically correct and complete? "
+    "Answer with ONLY 'YES' or 'NO' followed by a one-sentence reason.\n\n"
+)
+
+
+async def semantic_check_output(
+    role: str,
+    payload: dict,
+    llm_manager,  # LLMManager instance
+) -> list[str]:
+    """Run an LLM-based semantic quality check on agent output.
+
+    This is intended as a **sampling** pass — only called for ~20% of
+    rule-check-passed outputs to catch semantic issues that AST/regex
+    validators miss (e.g. code that parses but doesn't implement the
+    requirement).
+
+    Returns a list of issue strings (empty = passed).
+    """
+    if llm_manager is None:
+        return []
+
+    # Build a compact representation of the output
+    payload_summary = _summarize_for_semantic_check(role, payload)
+    if not payload_summary:
+        return []
+
+    system_prompt = _SEMANTIC_CHECK_PROMPTS.get(role, _DEFAULT_SEMANTIC_PROMPT)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": payload_summary[:2000]},
+    ]
+
+    try:
+        content, _ = await llm_manager.chat(
+            messages,
+            provider=None,  # use default
+            temperature=0.0,
+            max_tokens=64,
+            agent_role=f"{role}_semantic_check",
+        )
+        content_upper = content.strip().upper()
+        if content_upper.startswith("NO"):
+            reason = content[2:].strip().lstrip(",.-:; ")
+            logger.info("LLM semantic check failed for %s: %s", role, reason[:200])
+            return [f"语义检查未通过: {reason[:200]}"]
+        return []
+    except Exception:
+        logger.debug("LLM semantic check skipped for %s (LLM unavailable)", role)
+        return []
+
+
+def should_semantic_check() -> bool:
+    """Return True for ~20% of calls — controls sampling rate."""
+    return random.random() < _LLM_SEMANTIC_SAMPLE_RATE
+
+
+def _summarize_for_semantic_check(role: str, payload: dict) -> str:
+    """Build a compact text summary of agent output for the semantic checker."""
+    if role == "code_dev_agent":
+        files = payload.get("files", [])
+        snippets = []
+        for f in files[:3]:
+            path = f.get("path", "")
+            content = str(f.get("content", ""))[:400]
+            snippets.append(f"File: {path}\n{content}")
+        return "\n\n".join(snippets) or str(payload)[:1000]
+    if role == "planning_agent":
+        tasks = payload.get("sub_tasks", [])
+        lines = [f"Confidence: {payload.get('confidence', '?')}"]
+        for t in tasks[:5]:
+            lines.append(f"- {t.get('task_id','?')}: {str(t.get('description',''))[:200]}")
+        return "\n".join(lines)
+    # Generic: send the JSON as text
+    import json as _json
+    return _json.dumps(payload, ensure_ascii=False, default=str)[:2000]
 
 
 def _check_planning(payload: dict) -> list[str]:

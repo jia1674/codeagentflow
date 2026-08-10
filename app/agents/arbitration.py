@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -8,12 +9,72 @@ from app.agents.base import ARBITRATION_SYSTEM, AgentBase
 
 logger = logging.getLogger(__name__)
 
+# ── Semantic deadlock detection helpers (P3-29) ──
+
+_WORD_RE = re.compile(r"[\w一-鿿]+", re.UNICODE)
+
+
+def _normalize_text(text: str) -> set[str]:
+    """Tokenize and normalize text for similarity comparison."""
+    return {t.lower() for t in _WORD_RE.findall(text) if len(t) > 1}
+
+
+def _conflict_similarity(a, b) -> float:
+    """Compute Jaccard similarity between two conflicts' detail+evidence text.
+
+    Two conflicts with different types but similar text (e.g. both point to
+    the same file/function) get a high similarity score, enabling cross-type
+    deadlock detection.
+    """
+    text_a = f"{a.detail or ''} {a.evidence or ''}"
+    text_b = f"{b.detail or ''} {b.evidence or ''}"
+    tokens_a = _normalize_text(text_a)
+    tokens_b = _normalize_text(text_b)
+    if not tokens_a or not tokens_b:
+        return 0.0
+    return len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+
+# ── Arbitration thresholds ──
+# These are loaded from config (app.core.config.ArbitrationSettings) with the
+# hardcoded fallbacks below used ONLY at module-import time before settings are
+# available (e.g. during test collection).  At runtime the authoritative values
+# come from ``get_settings().arbitration`` — update .env or env vars to tune.
+#
+# To avoid stale module-level constants, always read through ``_arb_cfg()``.
+
+
+def _arb_cfg():
+    """Return the live arbitration settings, falling back to module defaults."""
+    try:
+        from app.core.config import get_settings
+        return get_settings().arbitration
+    except Exception:
+        pass
+
+    # Fallback sentinel — only used when settings aren't available (tests / import time)
+    class _Fallback:
+        heavy_threshold = 0.7
+        mild_threshold = 0.3
+        trust_window = 5
+        default_trust = 0.7
+        agent_initial_trust = {
+            "planning_agent": 0.60,
+            "code_dev_agent": 0.65,
+            "unit_test_agent": 0.65,
+            "static_scan_agent": 0.85,
+            "code_review_agent": 0.65,
+            "doc_package_agent": 0.75,
+        }
+    return _Fallback()
+
+
+# Legacy module-level aliases — kept for backward compatibility with any external
+# imports, but prefer ``_arb_cfg()`` in new code.
 HEAVY_THRESHOLD = 0.7
 MILD_THRESHOLD = 0.3
 TRUST_WINDOW = 5
 DEFAULT_TRUST = 0.7
 
-# Domain-specific initial trust scores
 AGENT_INITIAL_TRUST = {
     "planning_agent": 0.60,
     "code_dev_agent": 0.65,
@@ -32,6 +93,12 @@ class ConflictType(str, Enum):
     SANDBOX_ERROR = "sandbox_error"
     DEADLOCK = "deadlock"
     EMPTY_OUTPUT = "empty_output"
+    # Phase 5: fine-grained test-failure classifications
+    DEPENDENCY_ERROR = "dependency_error"
+    SYNTAX_ERROR = "syntax_error"
+    RUNTIME_ERROR = "runtime_error"
+    # Phase 6: coverage-driven quality gate
+    LOW_COVERAGE = "low_coverage"
 
 
 class RouteAction(str, Enum):
@@ -45,14 +112,30 @@ class TrustScore:
     agent_role: str
     recent_success_rate: float = DEFAULT_TRUST
     total_executions: int = 0
+    total_successes: int = 0
+    total_failures: int = 0
     decay_factor: float = 1.0
+    last_failure_time: float = 0.0   # epoch seconds — drives time-based decay
+
+    # Time-decay parameters for failure penalty recovery.
+    # When a failure occurs, trust is temporarily penalized.  As time
+    # passes without further failures, the penalty decays exponentially
+    # back toward 1.0 (no penalty).
+    #   decay(t) = 1 - (1 - MIN_DECAY) * exp(-λ * days_since_failure)
+    #   MIN_DECAY = max penalty at t=0 (30% → 70% trust reduction)
+    #   λ = recovery speed (0.5 → half-life ~1.4 days)
+    _DECAY_LAMBDA: float = 0.5
+    _MIN_DECAY: float = 0.3
 
     def __post_init__(self):
-        if self.agent_role in AGENT_INITIAL_TRUST and self.total_executions == 0 and self.recent_success_rate == DEFAULT_TRUST:
-            self.recent_success_rate = AGENT_INITIAL_TRUST[self.agent_role]
+        cfg = _arb_cfg()
+        if self.agent_role in cfg.agent_initial_trust and self.total_executions == 0 and self.recent_success_rate == DEFAULT_TRUST:
+            self.recent_success_rate = cfg.agent_initial_trust[self.agent_role]
 
     def record_result(self, success: bool):
-        n = min(self.total_executions, TRUST_WINDOW - 1)
+        import math, time as _time
+        cfg = _arb_cfg()
+        n = min(self.total_executions, cfg.trust_window - 1)
         old_weight = n / (n + 1)
         new_weight = 1 / (n + 1)
         delta = 1.0 if success else 0.0
@@ -60,12 +143,31 @@ class TrustScore:
             self.recent_success_rate * old_weight + delta * new_weight, 4
         )
         self.total_executions += 1
-        # age-based decay
-        if self.total_executions > TRUST_WINDOW:
-            self.decay_factor = round(self.decay_factor * 0.95, 4)
+        if success:
+            self.total_successes += 1
+        else:
+            self.total_failures += 1
+            self.last_failure_time = _time.time()
 
     def effective_trust(self) -> float:
-        return round(self.recent_success_rate * self.decay_factor, 4)
+        """Return trust score with time-based decay applied.
+
+        Failure penalty recovers over time using:
+          decay(t) = 1 - (1 - MIN_DECAY) * exp(-λ * days_since_failure)
+
+        - t=0 (recent failure):  decay = MIN_DECAY (max penalty)
+        - t → ∞ (old failure):   decay → 1.0 (fully recovered)
+
+        This means a failure 1 hour ago hurts trust more than one 1 week ago.
+        """
+        import math, time as _time
+        if self.last_failure_time <= 0 or self.total_failures == 0:
+            time_decay = 1.0
+        else:
+            days = (_time.time() - self.last_failure_time) / 86400.0
+            # Exponential recovery from MIN_DECAY toward 1.0
+            time_decay = 1.0 - (1.0 - self._MIN_DECAY) * math.exp(-self._DECAY_LAMBDA * days)
+        return round(self.recent_success_rate * time_decay, 4)
 
 
 @dataclass
@@ -137,6 +239,7 @@ class ArbitrationEngine:
         original_requirement: str,
         task_id: str,
         acceptance_text: str = "",
+        test_results: dict | None = None,
     ) -> ConflictReport:
         conflicts: list[Conflict] = []
 
@@ -153,8 +256,11 @@ class ArbitrationEngine:
         # Dimension 2: output consistency — rule engine
         conflicts.extend(self._check_output_consistency(agent_outputs))
 
-        # Dimension 3: runtime validation — sandbox errors
-        conflicts.extend(self._check_runtime(agent_outputs))
+        # Dimension 3: runtime validation — sandbox errors + test failure classification
+        conflicts.extend(self._check_runtime(agent_outputs, test_results))
+
+        # Dimension 3.5: coverage quality gate (Phase 6)
+        conflicts.extend(self._check_coverage(test_results))
 
         # Dimension 4: deadlock — same conflict type ≥ 2 consecutive times
         conflicts.extend(self._check_deadlock(conflicts, task_id))
@@ -173,9 +279,10 @@ class ArbitrationEngine:
         total_severity = sum(c.weighted_score * c.severity for c in conflicts)
 
         # Route
-        if total_severity >= HEAVY_THRESHOLD:
+        cfg = _arb_cfg()
+        if total_severity >= cfg.heavy_threshold:
             level, action = "heavy", RouteAction.HITL
-        elif total_severity >= MILD_THRESHOLD:
+        elif total_severity >= cfg.mild_threshold:
             level, action = "mild", RouteAction.FIX_ONCE
         else:
             level, action = "pass", RouteAction.PASS
@@ -400,8 +507,10 @@ class ArbitrationEngine:
 
         return conflicts
 
-    def _check_runtime(self, agent_outputs: list) -> list[Conflict]:
-        conflicts = []
+    def _check_runtime(self, agent_outputs: list, test_results: dict | None = None) -> list[Conflict]:
+        """Check sandbox/agent outputs for runtime errors, classifying failures
+        by error type for more precise correction routing (Phase 5)."""
+        conflicts: list[Conflict] = []
         for a in agent_outputs:
             content = a.output_content or {}
             sandbox_error = content.get("sandbox_error") or content.get("runtime_error")
@@ -413,7 +522,136 @@ class ArbitrationEngine:
                     detail=str(sandbox_error)[:500],
                     evidence={"sandbox_error": str(sandbox_error)[:500]},
                 ))
+
+        # ── Phase 5: classify test failures by error type from state.test_results ──
+        if not test_results:
+            return conflicts
+        failures: list[dict] = test_results.get("failures", [])
+
+        # Fallback: if structured parsing produced nothing but pytest reports failures,
+        # raise a generic TEST_FAILURE so the pipeline still knows something is wrong.
+        if not failures:
+            raw_failed = test_results.get("failed", 0)
+            raw_errors = test_results.get("errors", 0)
+            if raw_failed > 0 or raw_errors > 0:
+                conflicts.append(Conflict(
+                    type=ConflictType.TEST_FAILURE,
+                    severity=0.55,
+                    involved_roles=["unit_test_agent", "code_dev_agent"],
+                    detail=f"{raw_failed} failed, {raw_errors} errors (unstructured — traceback parsing may have missed format)",
+                    evidence={"raw_failed": raw_failed, "raw_errors": raw_errors},
+                ))
+            return conflicts
+
+        type_counts: dict[str, int] = {}
+        for f in failures:
+            if not isinstance(f, dict):
+                continue
+            err_type = f.get("error_type", "unknown")
+            type_counts[err_type] = type_counts.get(err_type, 0) + 1
+
+        total_failures = sum(type_counts.values())
+        if total_failures == 0:
+            return conflicts
+
+        # Classify by dominant error type
+        dominant = max(type_counts, key=type_counts.get)
+        ratio = type_counts[dominant] / total_failures
+
+        if dominant == "AssertionError" and ratio >= 0.5:
+            conflicts.append(Conflict(
+                type=ConflictType.TEST_FAILURE,
+                severity=0.65 + 0.1 * ratio,
+                involved_roles=["unit_test_agent", "code_dev_agent"],
+                detail=f"{type_counts[dominant]}/{total_failures} failures are AssertionError — logic error likely",
+                evidence={
+                    "failure_summary": dict(type_counts),
+                    "sample_failure": failures[0],
+                },
+            ))
+        elif dominant in ("ImportError", "ModuleNotFoundError"):
+            conflicts.append(Conflict(
+                type=ConflictType.DEPENDENCY_ERROR,
+                severity=0.7,
+                involved_roles=["unit_test_agent", "code_dev_agent"],
+                detail=f"{type_counts[dominant]}/{total_failures} failures are ImportError — dependency or config issue",
+                evidence={
+                    "failure_summary": dict(type_counts),
+                    "sample_failure": failures[0],
+                },
+            ))
+        elif dominant in ("SyntaxError", "IndentationError"):
+            conflicts.append(Conflict(
+                type=ConflictType.SYNTAX_ERROR,
+                severity=0.8,
+                involved_roles=["code_dev_agent"],
+                detail=f"{type_counts[dominant]}/{total_failures} failures are SyntaxError — generated code has syntax errors",
+                evidence={
+                    "failure_summary": dict(type_counts),
+                    "sample_failure": failures[0],
+                },
+            ))
+        elif dominant in ("AttributeError", "TypeError", "NameError"):
+            conflicts.append(Conflict(
+                type=ConflictType.RUNTIME_ERROR,
+                severity=0.6,
+                involved_roles=["unit_test_agent", "code_dev_agent"],
+                detail=f"{type_counts[dominant]}/{total_failures} failures are {dominant} — runtime logic error",
+                evidence={
+                    "failure_summary": dict(type_counts),
+                    "sample_failure": failures[0],
+                },
+            ))
+        else:
+            conflicts.append(Conflict(
+                type=ConflictType.TEST_FAILURE,
+                severity=0.55,
+                involved_roles=["unit_test_agent", "code_dev_agent"],
+                detail=f"{total_failures} test failures ({', '.join(f'{k}:{v}' for k, v in type_counts.items())})",
+                evidence={"failure_summary": dict(type_counts)},
+            ))
+
         return conflicts
+
+    def _check_coverage(self, test_results: dict | None) -> list[Conflict]:
+        """Check code coverage against the configured threshold (Phase 6).
+
+        Coverage below the threshold produces a LOW_COVERAGE conflict.
+        Severity scales with the gap: below 50% triggers HITL via high severity.
+        """
+        if not test_results:
+            return []
+        coverage = test_results.get("coverage") or {}
+        line_rate = coverage.get("line_rate")
+        if line_rate is None:
+            return []
+
+        try:
+            from app.core.config import get_settings
+            threshold = get_settings().harness.coverage_threshold
+        except Exception:
+            logger.warning("Coverage threshold config fetch failed, using default 0.8", exc_info=True)
+            threshold = 0.8
+
+        if line_rate >= threshold:
+            return []
+
+        gap = threshold - line_rate
+        severity = round(min(0.95, 0.35 + gap), 2)
+        return [Conflict(
+            type=ConflictType.LOW_COVERAGE,
+            severity=severity,
+            involved_roles=["unit_test_agent", "code_dev_agent"],
+            detail=(
+                f"Line coverage {line_rate:.1%} below threshold {threshold:.1%} "
+                f"(gap: {gap:.1%})"
+            ),
+            evidence={
+                "line_rate": line_rate,
+                "branch_rate": coverage.get("branch_rate"),
+                "threshold": threshold,
+            },
+        )]
 
     def _check_deadlock(self, current_conflicts: list[Conflict], task_id: str) -> list[Conflict]:
         conflicts = []
@@ -439,6 +677,41 @@ class ArbitrationEngine:
                     detail=f"冲突类型 '{c.type}'（{file_tag.lstrip(':') or '无文件信息'}）连续出现 {self._deadlock_history[key]} 次，触发死锁保护",
                     evidence={"consecutive_count": self._deadlock_history[key], "deadlock_key": key, "original_conflict": c.to_dict()},
                 ))
+
+        # ── Cross-type semantic deadlock detection (P3-29) ──
+        # Two conflicts with different types but highly similar evidence text
+        # likely point to the same underlying issue and should be treated as
+        # a deadlock even if the type-key doesn't match exactly.
+        if len(current_conflicts) >= 2:
+            _SEMANTIC_DEADLOCK_THRESHOLD = 0.55  # Jaccard similarity threshold
+            for i in range(len(current_conflicts)):
+                for j in range(i + 1, len(current_conflicts)):
+                    a, b = current_conflicts[i], current_conflicts[j]
+                    if a.type == b.type:
+                        continue  # same-type already handled above
+                    sim = _conflict_similarity(a, b)
+                    if sim >= _SEMANTIC_DEADLOCK_THRESHOLD:
+                        # Build a cross-type key
+                        cross_key = f"{task_id}:cross:{a.type}:{b.type}"
+                        count = self._deadlock_history.get(cross_key, 0) + 1
+                        self._deadlock_history[cross_key] = count
+                        if count >= 2:
+                            conflicts.append(Conflict(
+                                type=ConflictType.DEADLOCK,
+                                severity=0.80,
+                                involved_roles=list(set(a.involved_roles + b.involved_roles)),
+                                detail=(
+                                    f"语义死锁: 冲突 '{a.type}' 与 '{b.type}' "
+                                    f"指向相同代码段（相似度 {sim:.0%}），连续出现 {count} 次"
+                                ),
+                                evidence={
+                                    "semantic_deadlock": True,
+                                    "similarity": round(sim, 3),
+                                    "conflict_types": [a.type, b.type],
+                                    "consecutive_count": count,
+                                },
+                            ))
+
         return conflicts
 
     def clear_deadlock_history(self, task_id: str | None = None):
@@ -466,6 +739,7 @@ class ArbitrationAgent(AgentBase):
         acceptance_context: str = "",
         scan_context: str = "",
         review_context: str = "",
+        test_results: dict | None = None,
     ) -> ConflictReport:
         # Rule-engine phase: four-dimension detection + weighted scoring
         report = self.engine.detect(
@@ -474,10 +748,11 @@ class ArbitrationAgent(AgentBase):
             original_requirement=original_requirement,
             task_id=task_id,
             acceptance_text=acceptance_context,
+            test_results=test_results,
         )
 
         # LLM phase: semantic check on requirement-mismatch conflicts only
-        if report.total_severity >= MILD_THRESHOLD and self.llm:
+        if report.total_severity >= _arb_cfg().mild_threshold and self.llm:
             try:
                 llm_report = await self._llm_semantic_check(
                     task_id, agent_outputs, original_requirement, report,
@@ -561,6 +836,7 @@ class ArbitrationAgent(AgentBase):
                 type=cdata.get("type", ConflictType.REQUIREMENT_MISMATCH),
                 severity=float(cdata.get("severity", 0.5)),
                 involved_roles=cdata.get("involved_roles", []),
+                weighted_score=0.5,
                 detail=cdata.get("detail", ""),
                 evidence=cdata.get("evidence", {}),
             ))
@@ -604,9 +880,10 @@ class ArbitrationAgent(AgentBase):
             rule.next_action = llm.next_action
         else:
             # Re-evaluate routing based on merged total
-            if rule.total_severity >= HEAVY_THRESHOLD:
+            cfg = _arb_cfg()
+            if rule.total_severity >= cfg.heavy_threshold:
                 rule.level, rule.next_action = "heavy", RouteAction.HITL.value
-            elif rule.total_severity >= MILD_THRESHOLD:
+            elif rule.total_severity >= cfg.mild_threshold:
                 rule.level, rule.next_action = "mild", RouteAction.FIX_ONCE.value
             else:
                 rule.level, rule.next_action = "pass", RouteAction.PASS.value

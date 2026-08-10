@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from app.core.exceptions import HarnessFuseError, ValidationError
@@ -158,10 +160,9 @@ class TestAgentRegistry:
     def test_rate_limit(self, registry):
         d = AgentDefinition(role="planning_agent")
         registry.register(d)
-        for i in range(10):
-            registry.instantiate("planning_agent", f"task_{i}")
-            registry.destroy("planning_agent")
-        registry._call_counts["planning_agent"] = 10
+        # Fill the sliding window with enough timestamps to trigger the limit
+        now = time.time()
+        registry._call_counts["planning_agent"] = [now] * 10
         with pytest.raises(HarnessFuseError, match="Rate limit"):
             registry.instantiate("planning_agent", "task_011")
 

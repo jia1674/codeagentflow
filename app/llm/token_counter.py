@@ -42,3 +42,8 @@ class TokenCounter:
     @staticmethod
     def _char_estimate(text: str) -> int:
         return max(1, len(text) // 4)
+
+    @staticmethod
+    def estimate(text: str) -> int:
+        """Fast character-based token estimate (no model dispatch)."""
+        return TokenCounter._char_estimate(text)

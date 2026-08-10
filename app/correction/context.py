@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from app.orchestration.state import (
@@ -8,6 +9,8 @@ from app.orchestration.state import (
     FixScope,
     FixType,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def build_correction_note(state: Any, agent_role: str) -> str:
@@ -66,6 +69,7 @@ def coerce_instruction(value: Any) -> CorrectionInstruction:
         try:
             return CorrectionInstruction(**value)
         except Exception:
+            logger.warning("CorrectionInstruction coerce from dict failed, using default", exc_info=True)
             return CorrectionInstruction()
     return CorrectionInstruction()
 
@@ -135,10 +139,15 @@ def collect_correction_evidence(state: Any) -> list[str]:
 
     error_info = getattr(state, "error_info", None) or {}
     if error_info:
-        evidence.append(
+        msg = (
             f"错误: {error_info.get('code', 'UNKNOWN')}@{error_info.get('stage', '?')} - "
             f"{str(error_info.get('message', ''))[:240]}"
         )
+        # Include the actionable hint so the target agent knows *how* to recover
+        hint = error_info.get("hint", "")
+        if hint:
+            msg += f"\n修复建议: {hint}"
+        evidence.append(msg)
 
     return evidence
 

@@ -117,11 +117,10 @@ class ExceptionInterceptor:
                 self._observer.log_fuse_event(
                     task_id=task_id or "",
                     agent_role=agent_role,
-                    level=severity.value,
-                    message=str(exc),
+                    reason=f"[{severity.value}] {type(exc).__name__}: {exc}",
                 )
             except Exception:
-                pass
+                logger.warning("Observer log_fuse_event failed", exc_info=True)
 
         if severity == Severity.HEAVY and not isinstance(exc, HarnessFuseError):
             raise HarnessFuseError(str(exc)) from exc

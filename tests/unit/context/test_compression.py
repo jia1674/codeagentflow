@@ -76,4 +76,4 @@ class TestCompressionPipeline:
             assert len(result) <= 200
             return result
 
-        asyncio.get_event_loop().run_until_complete(run())
+        asyncio.run(run())

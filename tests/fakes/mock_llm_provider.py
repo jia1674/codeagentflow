@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 from app.llm.providers import BaseLLMProvider
@@ -40,6 +41,38 @@ class MockLLMProvider(BaseLLMProvider):
             return self.responses.pop(0)
 
         return ("{}", {"input_tokens": 0, "output_tokens": 0})
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> asyncio.Queue[dict]:
+        """Simulate streaming by chunking the pre-scripted response."""
+        self.call_log.append({
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        })
+        self.call_count += 1
+
+        q: asyncio.Queue[dict] = asyncio.Queue(maxsize=1024)
+
+        if self.fail_on_call is not None and self.call_count == self.fail_on_call:
+            q.put_nowait({"error": f"Simulated provider failure on call #{self.call_count}"})
+            q.put_nowait({"done": True, "accumulated": "", "usage": {}})
+            return q
+
+        if self.responses:
+            content, usage = self.responses.pop(0)
+        else:
+            content, usage = "{}", {"input_tokens": 0, "output_tokens": 0}
+
+        # Chunk into 4-char tokens with minimal delay
+        for i in range(0, len(content), 4):
+            q.put_nowait({"token": content[i:i + 4]})
+        q.put_nowait({"done": True, "accumulated": content, "usage": usage})
+        return q
 
     def count_tokens(self, text: str) -> int:
         return max(1, len(text) // 4)

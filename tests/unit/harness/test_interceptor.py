@@ -105,4 +105,5 @@ class TestExceptionInterceptor:
         interceptor2 = ExceptionInterceptor(observer=FakeObserver())
         interceptor2.intercept(ToolTimeoutError("t"), agent_role="a", task_id="t1")
         assert len(called) == 1
-        assert called[0]["level"] == "light"
+        assert "light" in called[0]["reason"]
+        assert "ToolTimeoutError" in called[0]["reason"]

@@ -167,7 +167,11 @@ class CodeChunker:
     # ── Helpers ──
 
     def _make_chunk(self, source_file: str, content: str, func_name: str = "", code_type: str = "python") -> CodeChunk:
-        chunk_id = hashlib.sha256(f"{source_file}:{content[:200]}".encode()).hexdigest()[:24]
+        # Use full content hash to prevent collisions when files share long
+        # common prefixes (e.g. generated test functions with boilerplate headers).
+        chunk_id = hashlib.sha256(
+            f"{source_file}:{content}".encode()
+        ).hexdigest()[:24]
         return CodeChunk(
             chunk_id=chunk_id,
             source_file=source_file,

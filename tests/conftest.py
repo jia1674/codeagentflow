@@ -48,6 +48,25 @@ async def client() -> AsyncGenerator[AsyncClient, None]:
 # ── Phase 6+ fixtures: mock LLM + orchestrator for integration testing ──
 
 
+@pytest.fixture(autouse=True)
+def _reset_all_singletons():
+    """Reset all singleton instances before each test to prevent state leakage."""
+    from app.context.manager import ContextManager
+    from app.harness.agent_lifecycle import AgentRegistry
+    from app.harness.sandbox import ToolWhitelist
+    from app.llm.manager import LLMManager
+    from app.mcp.bus import MCPMessageBus
+    from app.observability.logger import ObservationLogger
+
+    LLMManager.get_instance().clear_mock_provider()
+    ContextManager.reset_instance()
+    AgentRegistry.reset_instance()
+    ToolWhitelist.reset_instance()
+    LLMManager.reset_instance()
+    MCPMessageBus.reset_instance()
+    ObservationLogger.reset_instance()
+
+
 @pytest.fixture
 def mock_llm():
     """Inject a MockLLMProvider into LLMManager singleton, restore after test."""
@@ -55,11 +74,10 @@ def mock_llm():
     from tests.fakes.mock_llm_provider import MockLLMProvider
 
     mgr = LLMManager.get_instance()
-    saved = dict(mgr._clients)
     mock = MockLLMProvider()
-    mgr._clients = {"openai": mock, "deepseek": mock, "ollama": mock}
+    mgr.set_mock_provider(mock)
     yield mock
-    mgr._clients = saved
+    mgr.clear_mock_provider()
 
 
 @pytest.fixture

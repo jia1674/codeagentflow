@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.context_snapshot import ContextSnapshot
@@ -47,23 +48,26 @@ class SnapshotManager:
             raise RuntimeError("No DB session available for snapshot save")
 
     async def _save_with_session(self, db: AsyncSession, data: dict) -> str:
-        # Upsert — replace existing snapshot for same task_id
-        existing = await db.scalar(
+        # Atomic UPSERT: single round-trip instead of SELECT + INSERT/UPDATE.
+        stmt = pg_insert(ContextSnapshot).values(**data).on_conflict_do_update(
+            index_elements=["task_id"],
+            set_={
+                "layer_instant": data["layer_instant"],
+                "layer_short": data["layer_short"],
+                "layer_long": data["layer_long"],
+                "layer_global": data["layer_global"],
+                "total_token": data["total_token"],
+                "updated_at": data.get("updated_at", None),
+            },
+        )
+        result = await db.execute(stmt)
+        await db.flush()
+        # Return the snapshot_id — for a new insert the DB assigns it;
+        # for an update we fetch the existing row.
+        snap = await db.scalar(
             select(ContextSnapshot).where(ContextSnapshot.task_id == data["task_id"])
         )
-        if existing:
-            existing.layer_instant = data["layer_instant"]
-            existing.layer_short = data["layer_short"]
-            existing.layer_long = data["layer_long"]
-            existing.layer_global = data["layer_global"]
-            existing.total_token = data["total_token"]
-            await db.flush()
-            return existing.snapshot_id
-        else:
-            snap = ContextSnapshot(**data)
-            db.add(snap)
-            await db.flush()
-            return snap.snapshot_id
+        return snap.snapshot_id if snap else ""
 
     async def load(
         self,

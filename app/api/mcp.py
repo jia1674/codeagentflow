@@ -2,16 +2,15 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import get_db, get_mcp_bus
+from app.core.deps import get_mcp_bus, get_tool_whitelist
 from app.harness.sandbox import ToolDefinition
-from app.core.deps import get_tool_whitelist
+from app.mcp.bus import MCPAdapter, MCPEnvelope
 
 router = APIRouter(prefix="/mcp")
 
 
-class ToolRegisterRequest(BaseModel):
+class MCPToolRegisterRequest(BaseModel):
     name: str = Field(...)
     tool_type: str = Field(...)
     description: str = ""
@@ -27,8 +26,7 @@ class AgentMessageRequest(BaseModel):
 
 @router.post("/tool/register")
 async def register_tool(
-    req: ToolRegisterRequest,
-    db: AsyncSession = Depends(get_db),
+    req: MCPToolRegisterRequest,
     tools=Depends(get_tool_whitelist),
 ):
     td = ToolDefinition(
@@ -45,7 +43,6 @@ async def register_tool(
 
 @router.get("/tool/list")
 async def list_tools(
-    db: AsyncSession = Depends(get_db),
     tools=Depends(get_tool_whitelist),
 ):
     tool_names = tools.list_tools()
@@ -65,13 +62,9 @@ async def list_tools(
 @router.post("/send")
 async def send_message(
     req: AgentMessageRequest,
-    db: AsyncSession = Depends(get_db),
     bus=Depends(get_mcp_bus),
 ):
-    from app.mcp.bus import MCPEnvelope, MCPAdapter
-
     adapter = MCPAdapter(bus)
-    msg_id = ""
     if req.msg_type == "agent/request":
         msg_id = await adapter.agent_request(
             req.sender, req.recipient, req.payload, req.task_id
@@ -86,6 +79,8 @@ async def send_message(
         msg_id = await adapter.send_signal(
             req.sender, req.recipient, signal, data, req.task_id
         )
+    else:
+        return {"code": 5003, "msg": f"Unknown msg_type: {req.msg_type}", "data": None}
 
     return {"code": 0, "msg": "success", "data": {"message_id": msg_id}}
 
@@ -96,8 +91,16 @@ async def list_messages(
     sender: str = Query(default=""),
     msg_type: str = Query(default=""),
     limit: int = Query(default=50),
-    db: AsyncSession = Depends(get_db),
+    since: float | None = Query(default=None, description="Filter messages after this Unix timestamp"),
+    use_db_fallback: bool = Query(default=True, description="Fall back to DB when memory insufficient"),
     bus=Depends(get_mcp_bus),
 ):
-    msgs = await bus.get_messages(task_id, sender, msg_type, limit)
+    msgs = await bus.get_messages(
+        task_id=task_id,
+        sender=sender,
+        msg_type=msg_type,
+        limit=limit,
+        since=since,
+        use_db_fallback=use_db_fallback,
+    )
     return {"code": 0, "msg": "success", "data": {"messages": msgs}}

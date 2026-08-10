@@ -4,6 +4,7 @@ from app.harness.agent_lifecycle import (
     AgentRegistry,
     AgentStatus,
 )
+from app.harness.executor import BatchConfig, BatchExecutor, BatchReport, CaseResult
 from app.harness.interceptor import (
     ExceptionInterceptor,
     InterceptedError,
@@ -25,6 +26,10 @@ __all__ = [
     "AgentRegistry",
     "AgentStatus",
     "ASTSafetyChecker",
+    "BatchConfig",
+    "BatchExecutor",
+    "BatchReport",
+    "CaseResult",
     "ExceptionInterceptor",
     "InterceptedError",
     "IOLimiter",

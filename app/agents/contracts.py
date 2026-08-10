@@ -194,6 +194,185 @@ class ArbitrationOutput(ContractModel):
         return str(value)
 
 
+# ── Input contracts (P2-18: SEMAP protocol-driven engineering) ──
+
+
+class InputContract(BaseModel):
+    """Base class for agent input contracts.
+
+    Each agent defines an ``InputContract`` that validates the state fields
+    it depends on BEFORE execution.  If validation fails, the agent is
+    skipped with a structured error rather than crashing mid-execution.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    def validate_dependencies(self, state: dict) -> list[str]:
+        """Check that required upstream outputs exist in state.
+
+        Returns a list of missing dependency descriptions (empty = OK).
+        Subclasses override ``required_fields`` instead of this method.
+        """
+        missing: list[str] = []
+        for field in self.required_fields():
+            if not state.get(field):
+                missing.append(f"缺少上游输出: {field}")
+        return missing
+
+    @staticmethod
+    def required_fields() -> list[str]:
+        """Return the list of state field names this agent requires."""
+        return []
+
+
+class PlanningInputContract(InputContract):
+    @staticmethod
+    def required_fields() -> list[str]:
+        return []  # planning is the first node — only needs requirement
+
+
+class CodeDevInputContract(InputContract):
+    @staticmethod
+    def required_fields() -> list[str]:
+        return ["planning_output"]
+
+
+class UnitTestInputContract(InputContract):
+    @staticmethod
+    def required_fields() -> list[str]:
+        return ["code_dev_output"]
+
+
+class StaticScanInputContract(InputContract):
+    @staticmethod
+    def required_fields() -> list[str]:
+        return ["code_dev_output"]
+
+
+class CodeReviewInputContract(InputContract):
+    @staticmethod
+    def required_fields() -> list[str]:
+        return ["code_dev_output"]
+
+
+class DocGenInputContract(InputContract):
+    @staticmethod
+    def required_fields() -> list[str]:
+        return ["planning_output"]
+
+
+class ArbitrationInputContract(InputContract):
+    @staticmethod
+    def required_fields() -> list[str]:
+        return ["unit_test_output", "static_scan_output", "code_review_output"]
+
+
+# ── Lifecycle hooks (P2-18) ──
+
+
+class LifecycleHooks(BaseModel):
+    """Per-agent lifecycle hooks for SEMAP protocol enforcement.
+
+    Hooks run at node boundaries:
+      - ``on_enter``: called BEFORE the agent executes (input validation)
+      - ``on_exit``:  called AFTER the agent produces output (output validation)
+
+    Each hook returns ``(ok: bool, issues: list[str])``.
+    Both are best-effort — a failing hook logs a warning but does NOT abort
+    the pipeline (the arbitration node handles routing).
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    agent_role: str = ""
+    input_contract: type[InputContract] | None = None
+    output_contract: type[ContractModel] | None = None
+
+    def on_enter(self, state: dict) -> tuple[bool, list[str]]:
+        """Validate input state before agent execution."""
+        issues: list[str] = []
+        if self.input_contract is not None:
+            issues = self.input_contract().validate_dependencies(state)
+        return not issues, issues
+
+    def on_exit(self, output: dict) -> tuple[bool, list[str]]:
+        """Validate agent output after execution."""
+        issues: list[str] = []
+        if self.output_contract is not None:
+            try:
+                self.output_contract.model_validate(output)
+            except ValidationError as exc:
+                issues = [
+                    f"{'.'.join(str(p) for p in e.get('loc', ()))}: {e.get('msg', '')}"
+                    for e in exc.errors()
+                ]
+        return not issues, issues
+
+
+# Per-role lifecycle hooks registry
+LIFECYCLE_HOOKS: dict[str, LifecycleHooks] = {
+    "planning_agent": LifecycleHooks(
+        agent_role="planning_agent",
+        input_contract=PlanningInputContract,
+        output_contract=PlanningOutput,
+    ),
+    "code_dev_agent": LifecycleHooks(
+        agent_role="code_dev_agent",
+        input_contract=CodeDevInputContract,
+        output_contract=CodeDevOutput,
+    ),
+    "unit_test_agent": LifecycleHooks(
+        agent_role="unit_test_agent",
+        input_contract=UnitTestInputContract,
+        output_contract=UnitTestOutput,
+    ),
+    "static_scan_agent": LifecycleHooks(
+        agent_role="static_scan_agent",
+        input_contract=StaticScanInputContract,
+        output_contract=StaticScanOutput,
+    ),
+    "code_review_agent": LifecycleHooks(
+        agent_role="code_review_agent",
+        input_contract=CodeReviewInputContract,
+        output_contract=CodeReviewOutput,
+    ),
+    "doc_gen_agent": LifecycleHooks(
+        agent_role="doc_gen_agent",
+        input_contract=DocGenInputContract,
+        output_contract=DocGenOutput,
+    ),
+    "arbitration_agent": LifecycleHooks(
+        agent_role="arbitration_agent",
+        input_contract=ArbitrationInputContract,
+        output_contract=ArbitrationOutput,
+    ),
+}
+
+
+def check_node_enter(agent_role: str, state: dict) -> tuple[bool, list[str]]:
+    """Run the on_enter lifecycle hook for an agent role.
+
+    Called by the orchestrator before dispatching to an agent node.
+    Returns ``(ok, issues)``.
+    """
+    hooks = LIFECYCLE_HOOKS.get(agent_role)
+    if hooks is None:
+        return True, []
+    return hooks.on_enter(state)
+
+
+def check_node_exit(agent_role: str, output: dict) -> tuple[bool, list[str]]:
+    """Run the on_exit lifecycle hook for an agent role.
+
+    Called by the orchestrator after an agent produces output.
+    Returns ``(ok, issues)``.
+    """
+    hooks = LIFECYCLE_HOOKS.get(agent_role)
+    if hooks is None:
+        return True, []
+    return hooks.on_exit(output)
+
+
 CONTRACTS: dict[str, type[ContractModel]] = {
     "planning_agent": PlanningOutput,
     "code_dev_agent": CodeDevOutput,
@@ -206,16 +385,22 @@ CONTRACTS: dict[str, type[ContractModel]] = {
 
 
 def validate_agent_output(role: str, payload: Any) -> tuple[dict, list[str]]:
-    """Validate and normalize an agent JSON payload for downstream consumers."""
+    """Validate and normalize an agent JSON payload for downstream consumers.
+
+    Uses the unified ``AgentDescriptor`` registry so the output schema is
+    guaranteed to match the role's system prompt and self-checker.
+    """
     if not isinstance(payload, dict):
         return {"raw": payload}, [f"{role}: output must be a JSON object"]
 
-    contract = CONTRACTS.get(role)
-    if contract is None:
+    from app.agents.registry import get_agent_registry
+    desc = get_agent_registry().get(role)
+    if desc is None or desc.output_schema is None:
+        # No contract for this role (e.g. clarify_agent) — pass through as-is
         return payload, []
 
     try:
-        normalized = contract.model_validate(payload).model_dump(mode="json")
+        normalized = desc.output_schema.model_validate(payload).model_dump(mode="json")
     except ValidationError as exc:
         return {
             "raw": payload,

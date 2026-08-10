@@ -83,28 +83,28 @@ class TestToolWhitelist:
 
 
 class TestRateLimiter:
-    def test_allows_under_limit(self):
+    async def test_allows_under_limit(self):
         rl = RateLimiter(max_per_window=5, window_seconds=60)
         for _ in range(5):
-            rl.check("agent", "tool")
+            await rl.check("agent", "tool")
 
-    def test_blocks_over_limit(self):
+    async def test_blocks_over_limit(self):
         rl = RateLimiter(max_per_window=2, window_seconds=60)
-        rl.check("agent", "tool")
-        rl.check("agent", "tool")
+        await rl.check("agent", "tool")
+        await rl.check("agent", "tool")
         with pytest.raises(ToolRateLimitError):
-            rl.check("agent", "tool")
+            await rl.check("agent", "tool")
 
-    def test_reset(self):
+    async def test_reset(self):
         rl = RateLimiter(max_per_window=1, window_seconds=60)
-        rl.check("agent", "tool")
+        await rl.check("agent", "tool")
         rl.reset("agent", "tool")
-        rl.check("agent", "tool")  # should not raise
+        await rl.check("agent", "tool")  # should not raise
 
-    def test_per_agent_isolation(self):
+    async def test_per_agent_isolation(self):
         rl = RateLimiter(max_per_window=1, window_seconds=60)
-        rl.check("agent_a", "tool")
-        rl.check("agent_b", "tool")  # different agent, should be fine
+        await rl.check("agent_a", "tool")
+        await rl.check("agent_b", "tool")  # different agent, should be fine
 
 
 class TestSandboxConfig:

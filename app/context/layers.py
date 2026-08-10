@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from app.llm.token_counter import TokenCounter
+
 
 @dataclass
 class LayerInstant:
@@ -15,7 +17,7 @@ class LayerInstant:
     def add(self, role: str, content: str):
         self.messages.append({"role": role, "content": content})
         self.text = "\n".join(m["content"] for m in self.messages)
-        self.token_count = len(self.text) // 4
+        self.token_count = TokenCounter.estimate(self.text)
 
     def clear(self):
         self.text = ""
@@ -61,7 +63,7 @@ class LayerShort:
 
     def _rebuild(self):
         self.full_text = "\n".join(e["content"] for e in self.entries)
-        self.token_count = len(self.full_text) // 4
+        self.token_count = TokenCounter.estimate(self.full_text)
 
     def is_over_limit(self) -> bool:
         return self.token_count > self.MAX_TOKENS
@@ -111,7 +113,7 @@ class LayerLong:
 
     def _rebuild(self):
         combined = self.spec_text + "\n".join(self.chunk_texts.values())
-        self.token_count = len(combined) // 4
+        self.token_count = TokenCounter.estimate(combined)
 
     def to_dict(self) -> dict:
         return {
@@ -149,7 +151,7 @@ class LayerGlobal:
 
     def _rebuild(self):
         combined = f"{self.fixed_prompt}\n{self.code_standards}\n{self.tech_constraints}"
-        self.token_count = len(combined) // 4
+        self.token_count = TokenCounter.estimate(combined)
 
     def to_dict(self) -> dict:
         return {

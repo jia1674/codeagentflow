@@ -140,3 +140,16 @@ class BatchNotFoundError(AppException):
 class SystemError(AppException):
     def __init__(self, detail: str = "Internal server error"):
         super().__init__(code=9999, msg=detail, http_status=500)
+
+
+# ── Auth errors (6000~6999) ──
+
+
+class AuthError(AppException):
+    def __init__(self, detail: str = "Authentication failed"):
+        super().__init__(code=6001, msg=detail, http_status=401)
+
+
+class AuthExpiredError(AppException):
+    def __init__(self, detail: str = "API key expired"):
+        super().__init__(code=6002, msg=detail, http_status=401)

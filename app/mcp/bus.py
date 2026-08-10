@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -17,6 +18,24 @@ MCP_MSG_TYPES = {
     "agent/response",
     "agent/signal",
     "system/error",
+}
+
+# JSON-RPC 2.0 standard error codes
+# https://www.jsonrpc.org/specification#error_object
+MCP_ERROR_CODES = {
+    # ── Protocol-level (JSON-RPC 2.0 standard) ──
+    "PARSE_ERROR": -32700,
+    "INVALID_REQUEST": -32600,
+    "METHOD_NOT_FOUND": -32601,
+    "INVALID_PARAMS": -32602,
+    "INTERNAL_ERROR": -32603,
+    # ── Application-level (-32000 to -32099) ──
+    "TOOL_NOT_FOUND": -32001,
+    "TOOL_EXECUTION_FAILED": -32002,
+    "AGENT_NOT_FOUND": -32003,
+    "PERMISSION_DENIED": -32004,
+    "TIMEOUT": -32005,
+    "SANDBOX_REJECTED": -32006,
 }
 
 
@@ -71,9 +90,11 @@ class MCPMessageBus:
     """In-memory publish/subscribe bus — decouples Agent-Agent and Agent-Tool communication."""
 
     _instance: MCPMessageBus | None = None
+    _instance_lock = threading.Lock()
 
     def __init__(self):
         self._subscribers: dict[str, list[Callable]] = {}
+        self._subs_lock = threading.Lock()
         self._message_log: list[dict] = []
         self._max_log_size: int = 10_000
         self._lock = asyncio.Lock()
@@ -82,12 +103,15 @@ class MCPMessageBus:
     @classmethod
     def get_instance(cls) -> MCPMessageBus:
         if cls._instance is None:
-            cls._instance = cls()
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = cls()
         return cls._instance
 
     @classmethod
     def reset_instance(cls):
-        cls._instance = None
+        with cls._instance_lock:
+            cls._instance = None
 
     def set_db_factory(self, factory):
         self._db_factory = factory
@@ -95,13 +119,15 @@ class MCPMessageBus:
     # ── Subscribe / Unsubscribe ──
 
     def subscribe(self, recipient: str, callback: Callable):
-        self._subscribers.setdefault(recipient, []).append(callback)
+        with self._subs_lock:
+            self._subscribers.setdefault(recipient, []).append(callback)
         logger.debug(f"Subscriber added for '{recipient}'")
 
     def unsubscribe(self, recipient: str, callback: Callable):
-        subs = self._subscribers.get(recipient, [])
-        if callback in subs:
-            subs.remove(callback)
+        with self._subs_lock:
+            subs = self._subscribers.get(recipient, [])
+            if callback in subs:
+                subs.remove(callback)
 
     # ── Publish ──
 
@@ -123,9 +149,16 @@ class MCPMessageBus:
             except Exception as exc:
                 logger.debug(f"MCP persist skipped: {exc}")
 
-        # Notify subscribers
+        # Notify subscribers (N16: support both async and sync callbacks)
         subs = self._subscribers.get(envelope.recipient, []) + self._subscribers.get("*", [])
-        _ = [cb(envelope) for cb in subs]
+        for cb in subs:
+            try:
+                if asyncio.iscoroutinefunction(cb):
+                    await cb(envelope)
+                else:
+                    cb(envelope)
+            except Exception:
+                logger.debug("MCP subscriber callback failed", exc_info=True)
 
         logger.debug(f"MCP {envelope.type}: {envelope.sender} → {envelope.recipient}")
         return envelope.message_id
@@ -141,14 +174,20 @@ class MCPMessageBus:
                 recipient=envelope.recipient,
                 type=envelope.type,
                 payload=envelope.payload,
-                msg_metadata=envelope.to_metadata(),
+                msg_extra=envelope.to_metadata(),
             )
             session.add(msg)
             await session.commit()
 
     # ── Query ──
 
-    async def get_messages(self, task_id: str = "", sender: str = "", msg_type: str = "", limit: int = 50) -> list[dict]:
+    def _filter_in_memory(
+        self,
+        task_id: str = "",
+        sender: str = "",
+        msg_type: str = "",
+        since: float | None = None,
+    ) -> list[dict]:
         msgs = self._message_log
         if task_id:
             msgs = [m for m in msgs if m.get("task_id") == task_id]
@@ -156,14 +195,95 @@ class MCPMessageBus:
             msgs = [m for m in msgs if m.get("sender") == sender]
         if msg_type:
             msgs = [m for m in msgs if m.get("type") == msg_type]
-        return list(reversed(msgs))[-limit:]
+        if since is not None:
+            msgs = [m for m in msgs if m.get("timestamp", 0) >= since]
+        return list(reversed(msgs))
+
+    async def _query_db(
+        self,
+        task_id: str = "",
+        sender: str = "",
+        msg_type: str = "",
+        since: float | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Query historical messages from the database (post-restart fallback)."""
+        from datetime import datetime
+
+        from sqlalchemy import select
+
+        from app.models.mcp_message import MCPMessage
+
+        async with self._db_factory() as session:
+            stmt = select(MCPMessage).order_by(MCPMessage.created_at.desc()).limit(limit)
+            if task_id:
+                stmt = stmt.where(MCPMessage.task_id == task_id)
+            if sender:
+                stmt = stmt.where(MCPMessage.sender == sender)
+            if msg_type:
+                stmt = stmt.where(MCPMessage.type == msg_type)
+            if since is not None:
+                stmt = stmt.where(MCPMessage.created_at >= datetime.fromtimestamp(since))
+            result = await session.execute(stmt)
+            rows = result.scalars().all()
+            return [
+                {
+                    "message_id": r.message_id,
+                    "sender": r.sender,
+                    "recipient": r.recipient,
+                    "type": r.type,
+                    "payload": r.payload,
+                    "task_id": r.task_id,
+                    "timestamp": r.msg_extra.get("timestamp") if r.msg_extra else None,
+                }
+                for r in rows
+            ]
+
+    async def get_messages(
+        self,
+        task_id: str = "",
+        sender: str = "",
+        msg_type: str = "",
+        limit: int = 50,
+        since: float | None = None,
+        use_db_fallback: bool = True,
+    ) -> list[dict]:
+        # 1. Query in-memory log first (fast path)
+        results = self._filter_in_memory(task_id, sender, msg_type, since)
+
+        # 2. If results are insufficient and DB is available, supplement from DB
+        if len(results) < limit and use_db_fallback and self._db_factory:
+            try:
+                db_limit = limit - len(results)
+                db_results = await self._query_db(task_id, sender, msg_type, since, db_limit)
+                # Deduplicate by message_id (memory wins over DB)
+                mem_ids = {m["message_id"] for m in results}
+                for db_msg in db_results:
+                    if db_msg["message_id"] not in mem_ids:
+                        results.append(db_msg)
+                        mem_ids.add(db_msg["message_id"])
+            except Exception as exc:
+                logger.debug(f"MCP DB fallback query skipped: {exc}")
+
+        return results[:limit]
 
 
 class MCPAdapter:
     """Convenience layer over the message bus — standard factory methods for MCP envelopes."""
 
     def __init__(self, bus: MCPMessageBus | None = None):
-        self.bus = bus or MCPMessageBus.get_instance()
+        if bus is not None:
+            self.bus = bus
+        else:
+            # Fall back to singleton for backward compat (deprecated path)
+            import warnings
+            warnings.warn(
+                "MCPAdapter created without explicit bus — using get_instance(). "
+                "Pass bus explicitly or use deps.get_mcp_bus() instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self.bus = MCPMessageBus.get_instance()
 
     @staticmethod
     def new_message_id() -> str:
@@ -262,16 +382,22 @@ class MCPAdapter:
     async def error(
         self,
         sender: str,
-        error_code: int,
+        error_code: str | int,
         error_msg: str,
         task_id: str = "",
     ) -> str:
+        """Publish a system/error envelope.
+
+        *error_code* accepts either a key from :data:`MCP_ERROR_CODES`
+        (e.g. ``"TOOL_EXECUTION_FAILED"``) or a raw integer code.
+        """
+        code = MCP_ERROR_CODES.get(error_code, error_code) if isinstance(error_code, str) else error_code
         envelope = MCPEnvelope(
             message_id=self.new_message_id(),
             sender=sender,
             recipient="system",
             type="system/error",
-            payload={"code": error_code, "msg": error_msg},
+            payload={"code": code, "msg": error_msg},
             task_id=task_id,
         )
         return await self.bus.publish(envelope)

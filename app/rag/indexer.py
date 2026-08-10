@@ -133,12 +133,58 @@ class LocalEmbeddingProvider(EmbeddingProvider):
         return embeddings.tolist()
 
 
+def _auto_detect_embedding_provider(dim: int, model: str) -> EmbeddingProvider:
+    """Auto-detect available embedding provider in priority order.
+
+    Priority: local (BGE-M3) → OpenAI → DashScope → hash (fallback)
+    """
+    s = get_settings()
+
+    # 1. Try local sentence-transformers (BGE-M3, offline-capable)
+    try:
+        import sentence_transformers  # noqa: F401
+        logger.info("Auto-detected local embedding provider (BGE-M3)")
+        return LocalEmbeddingProvider(model_name=model or "BAAI/bge-m3", dim=dim)
+    except ImportError:
+        pass
+
+    # 2. Try OpenAI if API key is set
+    if s.openai_api_key:
+        logger.info("Auto-detected OpenAI embedding provider")
+        return OpenAIEmbeddingProvider(
+            model=model or "text-embedding-3-small",
+            api_key=s.openai_api_key,
+            base_url=s.openai_base_url or "https://api.openai.com/v1",
+            dim=dim,
+        )
+
+    # 3. Try DashScope (Tongyi) if API key is set
+    if s.dashscope_api_key:
+        logger.info("Auto-detected DashScope embedding provider")
+        return OpenAIEmbeddingProvider(
+            model=model or "text-embedding-v3",
+            api_key=s.dashscope_api_key,
+            base_url=s.dashscope_base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            dim=dim,
+        )
+
+    # 4. Final fallback: deterministic hash (no API key needed, non-semantic)
+    logger.warning(
+        "No embedding provider available (no local model, no API keys). "
+        "Falling back to hash-based embedding — retrieval will be non-semantic."
+    )
+    return HashEmbeddingProvider(dim=dim)
+
+
 def _build_embedding_provider() -> EmbeddingProvider:
     """Factory: RAG_EMBEDDING_PROVIDER → provider instance."""
     s = get_settings()
     provider_name = s.rag.embedding_provider
     dim = s.rag.embedding_dim
     model = s.rag.embedding_model
+
+    if provider_name == "auto":
+        return _auto_detect_embedding_provider(dim, model)
 
     if provider_name == "openai":
         api_key = s.openai_api_key or ""
@@ -153,15 +199,47 @@ def _build_embedding_provider() -> EmbeddingProvider:
     if provider_name == "local":
         return LocalEmbeddingProvider(model_name=model, dim=dim)
 
-    logger.info(f"Unknown embedding provider '{provider_name}', using hash fallback")
-    return HashEmbeddingProvider(dim=dim)
+    if provider_name == "hash":
+        return HashEmbeddingProvider(dim=dim)
+
+    logger.info(f"Unknown embedding provider '{provider_name}', using auto-detection fallback")
+    return _auto_detect_embedding_provider(dim, model)
 
 
 class RAGIndexer:
-    """Chunk embedding + PGVector insertion."""
+    """Chunk embedding + PGVector insertion.
+
+    Uses a module-level shared embedding provider to avoid creating a new
+    httpx.AsyncClient on every request.  Call ``close_shared_embedder()``
+    at process shutdown.
+    """
+
+    _shared_embedder: EmbeddingProvider | None = None
+    _shared_embedder_lock: "asyncio.Lock | None" = None
 
     def __init__(self, embedding_provider: EmbeddingProvider | None = None):
-        self.embedder = embedding_provider or _build_embedding_provider()
+        self.embedder = embedding_provider or self._get_shared_embedder()
+        self._owns_embedder = embedding_provider is not None  # only close if we didn't own it
+
+    @classmethod
+    def _get_shared_embedder(cls) -> EmbeddingProvider:
+        if cls._shared_embedder is None:
+            if cls._shared_embedder_lock is None:
+                import asyncio
+                cls._shared_embedder_lock = asyncio.Lock()
+            # Lock-free fast path: 99% of calls hit the cached instance
+            if cls._shared_embedder is None:
+                cls._shared_embedder = _build_embedding_provider()
+        return cls._shared_embedder
+
+    @classmethod
+    async def close_shared_embedder(cls):
+        """Close the shared embedding provider's HTTP client (call at shutdown)."""
+        if cls._shared_embedder is not None:
+            if hasattr(cls._shared_embedder, "close"):
+                await cls._shared_embedder.close()
+            cls._shared_embedder = None
+
 
     async def index_chunks(
         self,
@@ -173,10 +251,19 @@ class RAGIndexer:
         texts = [c["chunk_content"] for c in chunks]
         embeddings = await self.embedder.embed(texts)
 
-        for chunk_data, embedding in zip(chunks, embeddings):
-            existing = await db.scalar(
-                select(RagChunk).where(RagChunk.chunk_id == chunk_data["chunk_id"])
+        # Batch-fetch all existing chunks to avoid N+1 per-chunk queries
+        all_ids = [c["chunk_id"] for c in chunks]
+        existing_map: dict[str, RagChunk] = {}
+        if all_ids:
+            result = await db.execute(
+                select(RagChunk).where(RagChunk.chunk_id.in_(all_ids))
             )
+            for row in result.scalars().all():
+                existing_map[row.chunk_id] = row
+
+        for chunk_data, embedding in zip(chunks, embeddings):
+            cid = chunk_data["chunk_id"]
+            existing = existing_map.get(cid)
             if existing:
                 existing.chunk_content = chunk_data["chunk_content"]
                 existing.source_file = chunk_data.get("source_file")
@@ -185,7 +272,7 @@ class RAGIndexer:
                 existing.embedding = embedding
             else:
                 rag_chunk = RagChunk(
-                    chunk_id=chunk_data["chunk_id"],
+                    chunk_id=cid,
                     source_file=chunk_data.get("source_file"),
                     chunk_content=chunk_data["chunk_content"],
                     code_type=chunk_data.get("code_type", "python"),
@@ -194,15 +281,19 @@ class RAGIndexer:
                     context_long_id=chunk_data.get("context_long_id"),
                 )
                 db.add(rag_chunk)
-            chunk_ids.append(chunk_data["chunk_id"])
+            chunk_ids.append(cid)
 
         await db.flush()
         logger.info(f"Indexed {len(chunks)} chunks")
         return chunk_ids
 
     async def delete_chunks(self, chunk_ids: list[str], db: AsyncSession):
-        for cid in chunk_ids:
-            chunk = await db.scalar(select(RagChunk).where(RagChunk.chunk_id == cid))
-            if chunk:
-                await db.delete(chunk)
+        if not chunk_ids:
+            return
+        # Batch-fetch existing chunks, then delete in bulk
+        result = await db.execute(
+            select(RagChunk).where(RagChunk.chunk_id.in_(chunk_ids))
+        )
+        for chunk in result.scalars().all():
+            await db.delete(chunk)
         await db.flush()

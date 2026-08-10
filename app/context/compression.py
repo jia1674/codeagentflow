@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from app.core.config import get_settings
+from app.llm.token_counter import TokenCounter
 
 logger = logging.getLogger(__name__)
 
@@ -24,23 +26,23 @@ class ContextCompressor:
         """Compress the short-term layer, returning compressed text."""
         text = layer.full_text
 
-        if not text or len(text) // 4 <= max_tokens:
+        if not text or TokenCounter.estimate(text) <= max_tokens:
             return text
 
         text = self._step1_redundancy_filter(text)
-        if len(text) // 4 <= max_tokens:
+        if TokenCounter.estimate(text) <= max_tokens:
             layer.is_compressed = True
             layer.compressed_text = text
             return text
 
         text = self._step2_sliding_window(text, max_tokens)
-        if len(text) // 4 <= max_tokens:
+        if TokenCounter.estimate(text) <= max_tokens:
             layer.is_compressed = True
             layer.compressed_text = text
             return text
 
         text = await self._step3_llm_summary(text, max_tokens)
-        if len(text) // 4 <= max_tokens:
+        if TokenCounter.estimate(text) <= max_tokens:
             layer.is_compressed = True
             layer.compressed_text = text
             return text
@@ -52,7 +54,6 @@ class ContextCompressor:
 
     def _step1_redundancy_filter(self, text: str) -> str:
         """Remove duplicate code blocks and repeated stack traces."""
-        import re
 
         lines = text.split("\n")
         seen_blocks: set[str] = set()
@@ -107,7 +108,6 @@ class ContextCompressor:
         try:
             content, _ = await self.llm.chat(
                 messages=[{"role": "user", "content": prompt}],
-                provider="openai",
                 temperature=0.1,
                 max_tokens=max_tokens,
             )
@@ -128,4 +128,4 @@ class ContextCompressor:
         return text[:head_size] + "\n...[truncated]...\n" + text[-tail_size:]
 
     def estimate_tokens(self, text: str) -> int:
-        return max(1, len(text) // 4)
+        return TokenCounter.estimate(text)

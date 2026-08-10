@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from app.core.exceptions import ValidationError
-from app.mcp.bus import MCPAdapter, MCPEnvelope, MCPMessageBus, MCP_MSG_TYPES
+from app.mcp.bus import MCPAdapter, MCPEnvelope, MCPMessageBus, MCP_ERROR_CODES, MCP_MSG_TYPES
 
 
 class TestMCPEnvelope:
@@ -189,7 +189,8 @@ class TestMCPAdapter:
     @pytest.fixture
     def adapter(self):
         MCPMessageBus.reset_instance()
-        a = MCPAdapter()
+        bus = MCPMessageBus.get_instance()
+        a = MCPAdapter(bus)
         yield a
         MCPMessageBus.reset_instance()
 
@@ -244,3 +245,62 @@ class TestMCPAdapter:
         assert "agent/response" in MCP_MSG_TYPES
         assert "agent/signal" in MCP_MSG_TYPES
         assert "system/error" in MCP_MSG_TYPES
+
+
+class TestMCPErrorCodes:
+    """JSON-RPC 2.0 standard error code compliance."""
+
+    def test_protocol_level_codes_are_standard(self):
+        """Protocol-level codes must be in [-32768, -32600] per JSON-RPC 2.0."""
+        protocol_codes = {
+            "PARSE_ERROR": MCP_ERROR_CODES["PARSE_ERROR"],
+            "INVALID_REQUEST": MCP_ERROR_CODES["INVALID_REQUEST"],
+            "METHOD_NOT_FOUND": MCP_ERROR_CODES["METHOD_NOT_FOUND"],
+            "INVALID_PARAMS": MCP_ERROR_CODES["INVALID_PARAMS"],
+            "INTERNAL_ERROR": MCP_ERROR_CODES["INTERNAL_ERROR"],
+        }
+        for name, code in protocol_codes.items():
+            assert -32768 <= code <= -32600, f"{name}={code} not in JSON-RPC 2.0 protocol range"
+
+    def test_application_level_codes_are_in_range(self):
+        """Application-level codes must be in [-32099, -32000]."""
+        app_codes = {
+            k: v for k, v in MCP_ERROR_CODES.items()
+            if k not in ("PARSE_ERROR", "INVALID_REQUEST", "METHOD_NOT_FOUND",
+                         "INVALID_PARAMS", "INTERNAL_ERROR")
+        }
+        for name, code in app_codes.items():
+            assert -32099 <= code <= -32000, f"{name}={code} not in application error range"
+
+    def test_all_error_codes_are_unique(self):
+        """No duplicate error codes."""
+        codes = list(MCP_ERROR_CODES.values())
+        assert len(codes) == len(set(codes))
+
+    @pytest.mark.asyncio
+    async def test_adapter_error_with_string_code(self):
+        """MCPAdapter.error() accepts string key from MCP_ERROR_CODES."""
+        MCPMessageBus.reset_instance()
+        bus = MCPMessageBus.get_instance()
+        adapter = MCPAdapter(bus)
+        msg_id = await adapter.error(
+            "sandbox", "TOOL_EXECUTION_FAILED", "sandbox.execute timeout", task_id="t1"
+        )
+        assert msg_id
+        # Verify the numeric code was resolved
+        msgs = await bus.get_messages(task_id="t1")
+        payload = msgs[0]["payload"]
+        assert payload["code"] == MCP_ERROR_CODES["TOOL_EXECUTION_FAILED"]
+        MCPMessageBus.reset_instance()
+
+    @pytest.mark.asyncio
+    async def test_adapter_error_with_raw_int_code(self):
+        """MCPAdapter.error() still accepts raw int codes for backward compat."""
+        MCPMessageBus.reset_instance()
+        bus = MCPMessageBus.get_instance()
+        adapter = MCPAdapter(bus)
+        msg_id = await adapter.error("sandbox", 500, "custom error", task_id="t2")
+        assert msg_id
+        msgs = await bus.get_messages(task_id="t2")
+        assert msgs[0]["payload"]["code"] == 500
+        MCPMessageBus.reset_instance()

@@ -149,7 +149,7 @@ class LLMReranker(RerankerProvider):
                     candidates[cand_idx]["relevance"] = 1.0 - (rank_idx / max(1, len(candidates)))
                     candidates[cand_idx]["source"] = candidates[cand_idx].get("source", "") + "+llm-rerank"
         except Exception:
-            pass
+            logger.warning("RAG LLM re-rank parse failed, using raw candidates", exc_info=True)
 
         return sorted(candidates, key=lambda x: x.get("relevance", 0), reverse=True)
 
@@ -317,6 +317,7 @@ class RAGRetriever:
                 return expanded
             return ""
         except Exception:
+            logger.warning("RAG query expansion failed, using original query", exc_info=True)
             return ""
 
     def _merge_results(self, vector: list[dict], keyword: list[dict], limit: int) -> list[dict]:

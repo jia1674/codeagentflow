@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 from app.context.compression import ContextCompressor
@@ -21,6 +22,7 @@ class ContextManager:
     """
 
     _instance: ContextManager | None = None
+    _instance_lock = threading.Lock()
 
     def __init__(self):
         self.settings = get_settings()
@@ -37,12 +39,15 @@ class ContextManager:
     @classmethod
     def get_instance(cls) -> ContextManager:
         if cls._instance is None:
-            cls._instance = cls()
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = cls()
         return cls._instance
 
     @classmethod
     def reset_instance(cls):
-        cls._instance = None
+        with cls._instance_lock:
+            cls._instance = None
 
     def set_observer(self, observer):
         self._observer = observer
@@ -97,7 +102,11 @@ class ContextManager:
         """Check and compress short layer. Returns True if compression occurred."""
         if self.short.is_over_limit() and self.compressor:
             before = self.short.token_count
-            await self.compressor.compress_short_layer(self.short, self.short.MAX_TOKENS)
+            try:
+                await self.compressor.compress_short_layer(self.short, self.short.MAX_TOKENS)
+            except Exception:
+                logger.warning("Context compression failed, proceeding uncompressed", exc_info=True)
+                return False
             after = self.short.token_count
             if self._observer:
                 self._observer.log_context_compression(

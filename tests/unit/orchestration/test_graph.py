@@ -17,6 +17,17 @@ from app.orchestration.graph import (
     NODE_UNIT_TEST,
     AgentOrchestrator,
 )
+from app.orchestration.nodes import execute_agent_with_retry
+from app.orchestration.nodes.correction import (
+    _parse_correction_instruction,
+    _resolve_correction_instruction,
+)
+from app.runners.formatters import (
+    collect_outputs,
+    fmt_code,
+    fmt_plan,
+    fmt_scan,
+)
 from app.orchestration.state import (
     CorrectionInstruction,
     CorrectionRecord,
@@ -115,15 +126,18 @@ class TestAgentOrchestrator:
         g1 = orch.build()
         orch.reset()
         g2 = orch.build()
-        # _graph intentionally cached across resets to preserve checkpointer state
-        assert g1 is g2
+        # Per-mode caches are cleared by reset() so a mode-switched
+        # build() regenerates. Checkpointer is NOT reset — task states
+        # are isolated by thread_id.
+        assert g1 is not g2
 
     def test_trust_scores_initialized(self, orch):
         assert "planning_agent" in orch.trust_scores
         assert "code_dev_agent" in orch.trust_scores
         assert "unit_test_agent" in orch.trust_scores
         assert "doc_package_agent" in orch.trust_scores
-        assert len(orch.trust_scores) == 6
+        assert "clarify_agent" in orch.trust_scores
+        assert len(orch.trust_scores) == 7
 
     def test_trust_scores_reset(self, orch):
         orch.trust_scores["code_dev_agent"].record_result(False)
@@ -215,23 +229,23 @@ class TestAgentOrchestrator:
         assert result == "to_unit_test"
 
     def test_parse_correction_instruction_security_keyword(self, orch):
-        instr = orch._parse_correction_instruction("修复 SQL 注入漏洞，添加参数校验")
+        instr = _parse_correction_instruction("修复 SQL 注入漏洞，添加参数校验")
         assert instr.fix_type == FixType.SECURITY
 
     def test_parse_correction_instruction_coverage_keyword(self, orch):
-        instr = orch._parse_correction_instruction("增加单元测试覆盖率，补充边界条件")
+        instr = _parse_correction_instruction("增加单元测试覆盖率，补充边界条件")
         assert instr.fix_type == FixType.COVERAGE
 
     def test_parse_correction_instruction_logic_keyword(self, orch):
-        instr = orch._parse_correction_instruction("修复登录流程中的逻辑错误")
+        instr = _parse_correction_instruction("修复登录流程中的逻辑错误")
         assert instr.fix_type == FixType.LOGIC
 
     def test_parse_correction_instruction_performance_keyword(self, orch):
-        instr = orch._parse_correction_instruction("优化数据库查询效率，减少响应时间")
+        instr = _parse_correction_instruction("优化数据库查询效率，减少响应时间")
         assert instr.fix_type == FixType.PERFORMANCE
 
     def test_parse_correction_instruction_json_input(self, orch):
-        instr = orch._parse_correction_instruction(
+        instr = _parse_correction_instruction(
             '{"fix_type": "logic", "instruction": "fix loop condition", "priority": "high"}'
         )
         assert instr.fix_type == FixType.LOGIC
@@ -248,7 +262,7 @@ class TestAgentOrchestrator:
             ),
             fix_scope=FixScope.DOC_ONLY,
         )
-        instr = orch._resolve_correction_instruction(state)
+        instr = _resolve_correction_instruction(state)
         assert instr.fix_type == FixType.STYLE
         assert instr.fix_scope == FixScope.DOC_ONLY
         assert instr.priority == "high"
@@ -364,7 +378,7 @@ class TestAgentOrchestrator:
 
     def test_collect_outputs_empty(self, orch):
         state = GlobalState()
-        outputs = orch._collect_outputs(state)
+        outputs = collect_outputs(state)
         assert outputs == []
 
     def test_collect_outputs_partial(self, orch):
@@ -373,7 +387,7 @@ class TestAgentOrchestrator:
             code_dev_output={"files": [{"path": "x.py", "content": "def f(): pass"}]},
             agent_confidences={"planning_agent": 0.9, "code_dev_agent": 0.85},
         )
-        outputs = orch._collect_outputs(state)
+        outputs = collect_outputs(state)
         assert len(outputs) == 2
         roles = {o.agent_role for o in outputs}
         assert roles == {"planning_agent", "code_dev_agent"}
@@ -393,7 +407,7 @@ class TestAgentOrchestrator:
                 "code_review_agent": 0.75,
             },
         )
-        outputs = orch._collect_outputs(state)
+        outputs = collect_outputs(state)
         assert len(outputs) == 5
 
     def test_fmt_plan(self, orch):
@@ -403,7 +417,7 @@ class TestAgentOrchestrator:
                 {"phase": "测试", "description": "Write tests", "acceptance": "90% coverage"},
             ]
         })
-        text = orch._fmt_plan(state)
+        text = fmt_plan(state)
         assert "Implement API" in text
         assert "Write tests" in text
 
@@ -414,7 +428,7 @@ class TestAgentOrchestrator:
                 {"path": "app/models.py", "content": "class User:\n    pass"},
             ]
         })
-        text = orch._fmt_code(state)
+        text = fmt_code(state)
         assert "app/api.py" in text
         assert "FastAPI" in text
 
@@ -425,7 +439,7 @@ class TestAgentOrchestrator:
                 {"severity": "high", "file": "x.py", "line": 10, "message": "Use of eval"},
             ]
         })
-        text = orch._fmt_scan(state)
+        text = fmt_scan(state)
         assert "Found 3 issues" in text
         assert "eval" in text
 
@@ -515,7 +529,7 @@ class TestAgentOrchestrator:
                 )
 
         agent = FlakyAgent()
-        output = await orch._execute_agent_with_retry(agent, "t1", "Build API", "base prompt", "code_dev", max_retries=2)
+        output = await execute_agent_with_retry(agent, "t1", "Build API", "base prompt", "code_dev", max_retries=2)
         assert output.raw_json["files"][0]["path"] == "app/main.py"
         assert len(agent.prompts) == 2
         assert "Agent 输出自检反馈" in agent.prompts[1]

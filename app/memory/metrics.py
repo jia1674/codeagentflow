@@ -29,6 +29,7 @@ class MemoryMetrics:
             return self._session_factory()
         except Exception:
             self._db_ok = False
+            logger.warning("MemoryMetrics: database unavailable, operating in degraded mode")
             return None
 
     async def snapshot(self) -> dict:
@@ -45,6 +46,7 @@ class MemoryMetrics:
                 }
         except Exception:
             self._db_ok = False
+            logger.warning("MemoryMetrics: snapshot query failed", exc_info=True)
             return {"status": "db_error"}
 
     @staticmethod
