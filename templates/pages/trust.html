@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}信任看板{% endblock %}
+
+{% block content %}
+{# ── Hero ── #}
+<div class="bg-gradient-to-r from-indigo-600 to-purple-600 text-white p-6 rounded-xl mb-6">
+  <h1 class="text-2xl font-bold">🛡️ Agent 信任分数看板</h1>
+  <p class="text-indigo-100 mt-1 text-sm">Agent 历史成功率、衰减因子、信任趋势一览</p>
+</div>
+
+{# ── Explanation ── #}
+<div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6 text-sm">
+  <div class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
+    <div class="font-semibold text-gray-700 dark:text-gray-200 mb-1">📊 置信度加权</div>
+    <p class="text-gray-500 dark:text-gray-400">综合最近 5 次执行结果计算加权成功率</p>
+  </div>
+  <div class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
+    <div class="font-semibold text-gray-700 dark:text-gray-200 mb-1">📉 滑动窗口</div>
+    <p class="text-gray-500 dark:text-gray-400">仅统计最近 5 次，旧数据自动衰减淘汰</p>
+  </div>
+  <div class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 p-4">
+    <div class="font-semibold text-gray-700 dark:text-gray-200 mb-1">🛡️ 冷启动保护</div>
+    <p class="text-gray-500 dark:text-gray-400">新 Agent 初始信任值 0.70，防止误判</p>
+  </div>
+</div>
+
+{# ── Content area (server-rendered, HTMX-refreshable) ── #}
+<div id="trust-content">
+  {% include "partials/trust_content.html" %}
+</div>
+{% endblock %}

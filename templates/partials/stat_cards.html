@@ -1,0 +1,16 @@
+{# stat_cards — KPI metric cards in a row #}
+{% macro render_row(items, cols=4) %}
+{% if items %}
+<div class="grid gap-4" style="grid-template-columns: repeat({{ [cols, items|length]|min }}, 1fr);">
+  {% for value, label, color in items %}
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200
+              dark:border-gray-700 p-4 transition-transform hover:-translate-y-0.5">
+    <div class="text-2xl font-bold" style="color: {{ color }}">
+      {{ value }}
+    </div>
+    <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">{{ label }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endmacro %}

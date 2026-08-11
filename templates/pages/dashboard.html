@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}项目总览{% endblock %}
+
+{% block content %}
+{# ── Hero ── #}
+<div class="bg-gradient-to-r from-indigo-600 to-purple-600 text-white p-6 rounded-xl mb-6">
+  <h1 class="text-2xl font-bold">🏠 项目总览</h1>
+  <p class="text-indigo-100 mt-1 text-sm">多 Agent 协同研发自动化系统 · 实时流水线状态一览</p>
+</div>
+
+{# ── Content (server-rendered on first load, HTMX-refreshable) ── #}
+<div id="dashboard-content">
+  {% include "partials/dashboard_content.html" %}
+</div>
+
+{# ── Quick Actions ── #}
+<div class="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+  <a href="/tasks/create"
+     class="flex items-center justify-center gap-2 p-4 rounded-xl
+            bg-primary-600 hover:bg-primary-700 text-white font-medium
+            transition-all hover:-translate-y-0.5 shadow-sm hover:shadow-md">
+    🚀 新建研发任务
+  </a>
+  <button hx-get="/dashboard/kpi-fragment" hx-target="#dashboard-content" hx-swap="innerHTML"
+          class="flex items-center justify-center gap-2 p-4 rounded-xl
+                 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700
+                 text-gray-700 dark:text-gray-300 font-medium
+                 hover:bg-gray-50 dark:hover:bg-gray-700 transition-all">
+    🔄 刷新仪表盘
+  </button>
+</div>
+{% endblock %}

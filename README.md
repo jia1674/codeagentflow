@@ -5,59 +5,62 @@
 ## 架构概览
 
 ```
-                       Streamlit 前端工作台 (:8501)
-                            │  WebSocket 实时推送
-                            ▼
-                  FastAPI 统一网关 (:8000)
-                            │
-        ┌───────────────────┼───────────────────┐
-        ▼                   ▼                   ▼
-   ┌──────────┐      ┌──────────┐        ┌──────────┐
-   │ Context  │      │ LangGraph│        │  Harness │
-   │ 四层上下文│◄────►│ 编排引擎  │◄──────►│ 沙箱/熔断 │
-   └──────────┘      └──────────┘        └──────────┘
-                            │
-        ┌───────────────────┼───────────────────┐
-        ▼           ▼       ▼       ▼           ▼
-   Planning    CodeDev   UnitTest  StaticScan  CodeReview
-        │           │       │       ‖(并行)    │
-        └───────────┴───┬───┴────────┬─────────┘
-                        ▼            │
-                   Arbitration ◄─────┘
-                        │
-                        ▼
-                   Correction ◄── 人工修正介入
-              /        |             \
-     confirmed  doc_only/config   full/test_only
-        │              │                │
-        ▼              ▼                ▼
-   DocPackage     DocPackage     FixType 精准路由
-                                      │
-                   ┌──────────────────┼──────────────────┐
-                   ▼                  ▼                  ▼
-                CodeDev           UnitTest          StaticScan/Review
-                   │                  │                  │
-                   └──────────────────┴──────────────────┘
-        .zip 版本化交付  →  Arbitration → ...
+                  HTMX 前端 (同进程 :8000)
+                  Jinja2 + Alpine.js + Tailwind CSS
+                       │  SSE 直连 / HTMX AJAX
+                       ▼
+             FastAPI 统一网关 (:8000)
+                       │
+   ┌───────────────────┼───────────────────┐
+   ▼                   ▼                   ▼
+┌──────────┐      ┌──────────┐        ┌──────────┐
+│ Context  │      │ LangGraph│        │  Harness │
+│ 四层上下文│◄────►│ 编排引擎  │◄──────►│ 沙箱/熔断 │
+└──────────┘      └──────────┘        └──────────┘
+                       │
+   ┌───────────────────┼───────────────────┐
+   ▼           ▼       ▼       ▼           ▼
+Planning    CodeDev   UnitTest  StaticScan  CodeReview
+   │           │       │       ‖(并行)    │
+   └───────────┴───┬───┴────────┬─────────┘
+                   ▼            │
+              Arbitration ◄─────┘
+                   │
+                   ▼
+              Correction ◄── 人工修正介入
+         /        |             \
+confirmed  doc_only/config   full/test_only
+   │              │                │
+   ▼              ▼                ▼
+DocPackage     DocPackage     FixType 精准路由
+                                 │
+              ┌──────────────────┼──────────────────┐
+              ▼                  ▼                  ▼
+           CodeDev           UnitTest          StaticScan/Review
+              │                  │                  │
+              └──────────────────┴──────────────────┘
+   .zip 版本化交付  →  Arbitration → ...
 
 **7 节点流水线**：`规划 → 编码 → 单测 → 扫描‖评审(并行) → 仲裁 → 修正(人工) → 交付`
 
 **核心特性**：
-- **WebSocket 实时推送**：节点完成即时推送前端，轮询自动降级
+- **SSE 实时推送**：流水线进度通过 Server-Sent Events 直推前端 HTMX，DAG 可视化、统计卡片、HITL 面板实时更新
 - 置信度加权 × 动态信任衰减 × 四维冲突检测 → 统一人工修正节点
 - **4 种 FixScope + 6 种 FixType 精准路由**：全量修正按 security/logic/style/performance/coverage/general 跳转到最相关节点；test_only 强制重测；doc_only/config 直达交付
 - 单元测试**实际执行**（pytest 沙箱），非仅 AST 语法门
-- 交付前**代码自检**：import 检查、`pytest --collect-only`、依赖清单检查，报告写入 ZIP
+- 交付前**代码自检 + ZIP 后验证**：import 检查、`pytest --collect-only`、依赖清单检查、解包后 `compileall/pytest collect`，报告写入 ZIP
 - 静态扫描 & 代码评审**并行执行**，减少 wall-time ~25%
 - LLM 瞬时错误**自动重试**（429/503/timeout，指数退避 3 次）
 - Agent 输出**角色自检 + 反馈式重试**：按 planning/code_dev/unit_test/static_scan/code_review/doc_gen/arbitration 分角色校验输出边界，明显坏格式、占位实现、越界输出会带自检反馈重试
 - Agent Prompt **版本化/公开工作流/职责边界强化**：`config/prompts/*_agent.v1.yaml` 外置管理，支持 `CODEAGENTFLOW_PROMPT_VERSION` 切换；7 个 Agent 均内置公开检查点，Planning 输出 `test_plan/doc_plan`，Arbitration 支持结构化 `fix_plan`
 - 修正指令**结构化解析与证据注入**（6 种 FixType × 4 种 FixScope × 修正历史追踪 × 失败证据 × 修改边界）
-- 版本化交付（`_v{N}.zip`，含 CHANGELOG、质量评分、Dockerfile）
+- 版本化交付（`_v{N}.zip`，含 `manifest.json`、CHANGELOG、质量评分、Dockerfile、交付验证报告）
 - **CI/CD 自动化**：GitHub Actions（ruff + pytest + pip-audit）
 - **三层记忆系统**：L2 情节记忆（PipelineEpisode 持久化，流水线状态恢复）+ L3 语义记忆（跨任务知识复用，自动从交付物提取），DB 不可用时自动降级
 
 ## 快速开始
+
+> **环境要求**：Python 3.11+、Docker Compose v2、PostgreSQL 16（Docker 部署自动提供）
 
 ### Docker Compose（推荐）
 
@@ -69,7 +72,7 @@ docker compose -f docker/docker-compose.yml up -d
 
 服务启动后：
 - 后端 API 文档：http://localhost:8000/docs
-- 前端工作台：http://localhost:8501
+- 前端工作台：http://localhost:8000/dashboard
 
 ### 本地开发
 
@@ -80,10 +83,7 @@ cp .env.example .env
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-前端（另一个终端）：
-```bash
-streamlit run frontend/app.py
-```
+前端已与后端合并为单进程 — 直接访问 http://localhost:8000/dashboard 即可使用完整工作台，无需额外启动 Streamlit。
 
 ### Mock 演示模式
 
@@ -107,7 +107,7 @@ curl -X POST "http://localhost:8000/api/agent/run/demo3?requirement=数据导出
 | 层 | 技术 |
 |---|------|
 | Web 框架 | FastAPI 0.111+ |
-| 前端 | Streamlit 1.35+ |
+| 前端 | Jinja2 + HTMX 2.0 + Alpine.js 3.x + Tailwind CSS 3.x |
 | Agent 编排 | LangGraph 0.1+ |
 | LLM 底座 | OpenAI / DeepSeek / 通义千问 / 智谱GLM / Moonshot / Ollama |
 | 数据库 | PostgreSQL 16 + pgvector |
@@ -131,18 +131,33 @@ curl -X POST "http://localhost:8000/api/agent/run/demo3?requirement=数据导出
 
 ## API 端点
 
+### 后端 API
+
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/health` | 健康检查 |
 | `GET` | `/api/agent/models` | 可用 LLM 模型列表 |
 | `POST` | `/api/agent/run/{task_id}` | 启动流水线（异步后台执行） |
 | `GET` | `/api/agent/state/{task_id}` | 查询任务状态（含 test_results、delivery_self_check、package_version） |
-| `POST` | `/api/agent/resume/{task_id}` | 人工修正介入（支持 `fix_type` + `fix_scope` + `confirmed`；前端修正类型会透传到后端路由） |
+| `GET` | `/api/agent/stream/{task_id}` | SSE 实时事件流（HTMX 消费） |
+| `POST` | `/api/agent/resume/{task_id}` | 人工修正介入（支持 `fix_type` + `fix_scope` + `confirmed`） |
 | `GET` | `/api/agent/trust-scores` | Agent 信任分数 |
 | `GET` | `/api/agent/package/{task_id}/versions` | 查询版本化交付物列表 |
 | `GET` | `/api/agent/download/{task_id}` | 下载交付物 ZIP（支持 `?version=N`） |
 | `WS` | `/api/agent/ws/{task_id}` | WebSocket 实时事件流 |
 | `GET` | `/docs` | OpenAPI 交互文档 |
+
+### 前端页面
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `GET` | `/dashboard` | 项目总览仪表盘 |
+| `GET` | `/tasks/create` | 任务创建 + 实时监控 |
+| `GET` | `/tasks` | 任务监控查询 |
+| `GET` | `/tasks/{task_id}` | 指定任务监控 |
+| `GET` | `/delivery` | 交付物查看 |
+| `GET` | `/trust` | Agent 信任看板 |
+| `POST` | `/tasks/run` | 提交任务创建表单 |
 
 ## 项目结构
 
@@ -154,7 +169,7 @@ codeagentflow/
 │   ├── core/             # 配置、中间件、依赖注入、EventBus
 │   ├── orchestration/    # LangGraph 编排引擎（7 节点 + FixScope/FixType 修正路由）
 │   ├── correction/       # 修正上下文、失败证据优先级、修改边界和收敛保护
-│   ├── delivery/         # 交付打包辅助、质量门、交付前自检
+│   ├── delivery/         # 交付打包辅助、manifest、质量门、交付前/ZIP后验证
 │   ├── agents/           # Agent 实现（Prompt 加载 + 输出契约/自检 + Arbitration）
 │   ├── llm/              # LLM 管理器（6 厂商 × 21 模型）
 │   ├── context/          # 四层上下文管理（压缩/注入/权限）
@@ -165,7 +180,14 @@ codeagentflow/
 │   ├── rag/              # RAG 分块(AST)/索引(多Provider)/检索(RRF Rerank)
 │   └── observability/    # 全链路日志/追踪
 ├── frontend/
-│   └── app.py            # Streamlit 工作台（WebSocket 混合模式 + 并行 DAG）
+│   └── app.py            # Streamlit 工作台（已归档，新前端见 templates/）
+├── templates/            # Jinja2 模板（HTMX + Alpine.js 前端）
+│   ├── base.html         # 根布局（暗色模式、CDN）
+│   ├── pages/            # 5 个页面模板
+│   └── partials/         # 14 个可复用组件/片段
+├── static/               # 静态资源
+│   ├── css/app.css       # DAG 动画、骨架屏、自定义样式
+│   └── js/charts.js      # Plotly 图表辅助函数
 ├── tests/
 │   ├── unit/             # 单元测试（302 tests）
 │   ├── integration/      # 集成测试（23 tests）
@@ -193,7 +215,7 @@ pytest -v
 ## 安全
 
 - **API Key** 通过 `X-API-Key` Header 传递，不在 URL 中暴露
-- **CORS** 限制为 localhost:8501（Streamlit 前端）
+- **CORS** 限制为 localhost:8501（同源前端不需要跨域）
 - **速率限制** 10 req/s per IP + endpoint
 - **安全响应头**：`X-Content-Type-Options`, `X-Frame-Options`, `HSTS`, `Referrer-Policy`
 - **工具白名单**：各 Agent 独立工具授权，未授权工具拦截执行

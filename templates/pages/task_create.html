@@ -1,0 +1,241 @@
+{% extends "base.html" %}
+{% block title %}任务创建{% endblock %}
+
+{% block content %}
+<div x-data="taskForm()" x-init="init()">
+
+{# ── Hero ── #}
+<div class="bg-gradient-to-r from-indigo-600 to-purple-600 text-white p-6 rounded-xl mb-6">
+  <h1 class="text-2xl font-bold">🚀 创建研发任务</h1>
+  <p class="text-indigo-100 mt-1 text-sm">输入需求描述，多 Agent 协同流水线自动完成规划→编码→测试→审查→交付</p>
+</div>
+
+<div class="grid grid-cols-1 lg:grid-cols-[3fr_2fr] gap-6">
+  {# ── Left: Form ── #}
+  <div>
+    {# Idle form (shown when not running) #}
+    <div x-show="!running" id="task-form-area">
+      <form id="task-form"
+            hx-post="/tasks/run"
+            hx-target="#live-container"
+            hx-swap="innerHTML"
+            hx-indicator="#submit-spinner"
+            @submit="running = true; saveConfig()">
+
+        <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-5 mb-4">
+          <label class="block text-sm font-medium text-gray-700 dark:text-gray-200 mb-2">
+            需求描述 <span class="text-red-500">*</span>
+          </label>
+          <textarea name="requirement" rows="6"
+                    class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg
+                           bg-white dark:bg-gray-700 text-sm
+                           focus:ring-2 focus:ring-primary-500 focus:border-primary-500 outline-none
+                           transition-colors resize-y"
+                    placeholder="描述你的开发需求，例如：开发一个 FastAPI 用户管理接口，包含注册、登录、信息修改功能">开发一个 FastAPI 用户管理接口，包含用户注册、登录（JWT 认证）、个人信息修改和查询接口，集成 PostgreSQL 数据库，提供完整的 API 文档和单元测试。</textarea>
+
+          <div class="mt-3">
+            <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">任务 ID（可选，留空自动生成）</label>
+            <input type="text" name="task_id"
+                   placeholder="留空自动生成"
+                   class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg
+                          bg-white dark:bg-gray-700 text-sm font-mono
+                          focus:ring-2 focus:ring-primary-500 focus:border-primary-500 outline-none">
+          </div>
+
+          {# Hidden config fields bound to Alpine state #}
+          <input type="hidden" name="mock" :value="useMock ? mockRoute : 'off'">
+          <input type="hidden" name="provider" x-model="provider">
+          <input type="hidden" name="model" x-model="model">
+          <input type="hidden" name="api_key" x-model="apiKey">
+
+          <div class="mt-4">
+            <button type="submit"
+                    class="w-full py-3 bg-primary-600 hover:bg-primary-700 disabled:bg-gray-400
+                           text-white font-semibold rounded-lg transition-all
+                           hover:-translate-y-0.5 disabled:translate-y-0 shadow-sm hover:shadow-md
+                           disabled:shadow-none"
+                    :disabled="!requirementValid">
+              🚀 提交任务
+            </button>
+          </div>
+          <div id="submit-spinner" class="htmx-indicator text-center py-2">
+            <span class="text-sm text-gray-400">正在启动流水线...</span>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    {# Live monitoring area (shown after submitting) #}
+    <div x-show="running" id="live-container" class="animate-fade-in">
+      <div class="flex items-center justify-center py-12 text-gray-400">
+        <span>启动中...</span>
+      </div>
+    </div>
+  </div>
+
+  {# ── Right: Config ── #}
+  <div x-show="!running" class="space-y-4">
+    {# Mock mode toggle #}
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-5">
+      <div class="flex items-center justify-between">
+        <div>
+          <div class="text-sm font-medium text-gray-700 dark:text-gray-200">🎭 Mock 演示模式</div>
+          <div class="text-xs text-gray-400 mt-0.5">使用模拟流水线，无需 LLM API Key</div>
+        </div>
+        <button type="button" @click="useMock=!useMock; saveConfig()"
+                :class="useMock ? 'bg-primary-600' : 'bg-gray-300 dark:bg-gray-600'"
+                class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors duration-200">
+          <span :class="useMock ? 'translate-x-6' : 'translate-x-1'"
+                class="inline-block h-4 w-4 transform rounded-full bg-white transition-transform duration-200"></span>
+        </button>
+      </div>
+
+      {# Demo route selector #}
+      <div x-show="useMock" x-cloak class="mt-3">
+        <label class="block text-xs text-gray-500 mb-1">演示路由</label>
+        <select x-model="mockRoute" @change="saveConfig()"
+                class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg
+                       bg-white dark:bg-gray-700 text-sm outline-none">
+          <option value="golden">✨ Golden — 完美执行</option>
+          <option value="fix">🔧 Fix — 需一次修正</option>
+          <option value="hitl">🛑 HITL — 需人工介入</option>
+        </select>
+      </div>
+    </div>
+
+    {# Model selector #}
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-5"
+         :class="{ 'opacity-50 pointer-events-none': useMock }">
+      <div class="text-sm font-medium text-gray-700 dark:text-gray-200 mb-3">🤖 模型配置</div>
+
+      {% set providers = model_registry or {} %}
+      {% if providers %}
+      <div class="space-y-3">
+        <div>
+          <label class="block text-xs text-gray-500 mb-1">Provider</label>
+          <select x-model="provider" @change="onProviderChange(); saveConfig()"
+                  class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg
+                         bg-white dark:bg-gray-700 text-sm outline-none">
+            {% for key, info in providers.items() %}
+            <option value="{{ key }}">{{ {'openai':'🤖','deepseek':'🐋','qwen':'☁️','zhipu':'🧠','moonshot':'🌙','ollama':'🦙'}.get(key,'') }} {{ info.get('label',key) }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% set first = providers.values()|first if providers else {} %}
+        {% set first_key = providers.keys()|first if providers else '' %}
+        <div>
+          <label class="block text-xs text-gray-500 mb-1">模型</label>
+          <select x-model="model" @change="saveConfig()"
+                  class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg
+                         bg-white dark:bg-gray-700 text-sm outline-none">
+            {% for key, info in providers.items() %}
+            <optgroup label="{{ info.get('label',key) }}">
+              {% for m in info.get('models',[]) %}
+              <option value="{{ m }}">{{ m }}</option>
+              {% endfor %}
+            </optgroup>
+            {% endfor %}
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-gray-500 mb-1">API Key</label>
+          <div class="relative" x-data="{ showKey: false }">
+            <input :type="showKey ? 'text' : 'password'"
+                   x-model="apiKey" @input="saveConfig()"
+                   placeholder="sk-..."
+                   class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg
+                          bg-white dark:bg-gray-700 text-sm font-mono outline-none pr-16">
+            <button type="button" @click="showKey=!showKey"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-gray-400 hover:text-gray-600">
+              <span x-show="!showKey">👁️</span><span x-show="showKey">🙈</span>
+            </button>
+          </div>
+        </div>
+      </div>
+      {% else %}
+      <p class="text-sm text-gray-400">模型注册表不可用</p>
+      {% endif %}
+    </div>
+
+    {# Pipeline preview #}
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-5">
+      <div class="text-sm font-medium text-gray-700 dark:text-gray-200 mb-3">🔀 流水线预览</div>
+      <div class="space-y-2">
+        {%
+          set pipeline_preview = [
+            ('📋','规划', '分析需求，拆解子任务'),
+            ('💻','编码', '生成代码实现'),
+            ('🧪','单测', '编写并运行单元测试'),
+            ('🔍👀','扫描‖评审', '并行执行静态扫描和代码评审'),
+            ('⚖️','仲裁', '裁决冲突，决定下一步'),
+            ('✋','修正', '根据反馈修正代码'),
+            ('📦','交付', '生成文档并打包'),
+          ]
+        %}
+        {% for icon, label, desc in pipeline_preview %}
+        <div class="flex items-center gap-3 p-2 rounded-lg {% if label == '扫描‖评审' %}bg-indigo-50 dark:bg-indigo-900/10{% endif %}">
+          <span class="text-base w-8 text-center">{{ icon }}</span>
+          <div>
+            <div class="text-sm font-medium text-gray-700 dark:text-gray-200">{{ label }}</div>
+            <div class="text-xs text-gray-400">{{ desc }}</div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<script src="/static/js/charts.js"></script>
+<script>
+  function taskForm() {
+    return {
+      running: false,
+      useMock: true,
+      mockRoute: 'golden',
+      provider: '{{ (model_registry or {}).keys()|first or 'openai' }}',
+      model: '{{ ((model_registry or {}).values()|first or {}).get('default_model','') or 'gpt-4o' }}',
+      apiKey: '',
+
+      get requirementValid() {
+        var ta = document.querySelector('#task-form textarea[name=requirement]');
+        return ta && ta.value.trim().length >= 10;
+      },
+
+      init() {
+        // Restore config from localStorage
+        var saved = localStorage.getItem('cf-task-config');
+        if (saved) {
+          try {
+            var c = JSON.parse(saved);
+            this.useMock = c.useMock !== undefined ? c.useMock : true;
+            this.mockRoute = c.mockRoute || 'golden';
+            this.provider = c.provider || this.provider;
+            this.model = c.model || this.model;
+            this.apiKey = c.apiKey || '';
+          } catch(e) {}
+        }
+      },
+
+      saveConfig() {
+        localStorage.setItem('cf-task-config', JSON.stringify({
+          useMock: this.useMock,
+          mockRoute: this.mockRoute,
+          provider: this.provider,
+          model: this.model,
+          apiKey: this.apiKey,
+        }));
+      },
+
+      onProviderChange() {
+        // Reset model when provider changes — server-side rendering handles defaults
+        this.saveConfig();
+      },
+    };
+  }
+</script>
+{% endblock %}

@@ -1,0 +1,93 @@
+{# monitor_panel.html — Full task monitor panel (HTMX fragment) #}
+{% import "partials/status_banner.html" as banner %}
+{% import "partials/error_banner.html" as err %}
+{% import "partials/dag.html" as dag %}
+{% import "partials/stat_cards.html" as stat %}
+
+{% set s = state or {} %}
+{% set error_info = s.get('error_info') %}
+{% set error_msg = s.get('error') %}
+{% set completed = s.get('completed', False) %}
+{% set correction_active = s.get('correction_active', False) %}
+{% set clarification_active = s.get('clarification_active', False) %}
+{% set current_stage = s.get('current_stage', '') %}
+{% set timings = s.get('node_timings', {}) %}
+{% set confs = s.get('agent_confidences', {}) %}
+{% set tokens = s.get('token_usage', {}) %}
+{% set fix_count = s.get('fix_count', 0) %}
+{% set tid = task_id or s.get('task_id','') %}
+
+{# Status banner #}
+{% if error_msg or error_info %}
+  {{ err.render({'code': error_info.get('code',''), 'message': error_msg or error_info.get('message',''),
+                  'hint': error_info.get('hint',''), 'stage': error_info.get('stage','')}) }}
+  {{ banner.render('error', tid) }}
+{% elif correction_active %}
+  {{ banner.render('hitl', tid, '修正轮次: ' + fix_count|string) }}
+{% elif clarification_active %}
+  {{ banner.render('clarify', tid) }}
+{% elif completed %}
+  {{ banner.render('completed', tid) }}
+{% else %}
+  {{ banner.render('running', tid, '阶段: ' + current_stage) }}
+{% endif %}
+
+{# DAG #}
+{{ dag.render(current_stage, timings, correction_active) }}
+
+{# Timing + confidence charts (Plotly.js) #}
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-4">
+    <div class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-2">⏱️ 节点耗时</div>
+    <div id="timing-chart" style="min-height:220px"></div>
+  </div>
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-4">
+    <div class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-2">🎯 Agent 置信度</div>
+    <div id="confidence-chart" style="min-height:220px"></div>
+  </div>
+</div>
+
+{# KPI detail cards #}
+{% set total_tokens = (tokens.get('input',0) or 0) + (tokens.get('output',0) or 0) %}
+{{ stat.render_row([
+  (current_stage or '-', "当前阶段", "#6366f1"),
+  (fix_count|string, "修正次数", "#f59e0b" if fix_count > 0 else "#10b981"),
+  (total_tokens|string, "Token 消耗", "#3b82f6"),
+  (s.get('requirement','')[:60], "需求概览", "#8b5cf6"),
+]) }}
+
+{# Raw JSON expander (Alpine) #}
+{% if s %}
+<div class="mt-6" x-data="{ open: false }">
+  <button @click="open=!open"
+          class="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200
+                 flex items-center gap-1 transition-colors">
+    <span x-show="!open">▶</span><span x-show="open">▼</span> 原始数据 (JSON)
+  </button>
+  <div x-show="open" x-cloak class="mt-2">
+    <pre class="code-block text-xs max-h-96 overflow-y-auto">{{ s|tojson(indent=2)|truncate(8000) }}</pre>
+  </div>
+</div>
+{% endif %}
+
+{# Auto-refresh for running tasks #}
+{% if not completed and not correction_active and not error_msg %}
+<div hx-get="/tasks/{{ tid }}/monitor-panel"
+     hx-trigger="every 3s"
+     hx-swap="innerHTML"
+     hx-target="#monitor-content">
+</div>
+{% endif %}
+
+{# Plotly charts render (if data present) #}
+{% if timings %}
+<script>
+  (function(){
+    if(typeof Plotly === 'undefined') return;
+    var timings = {{ timings|tojson }};
+    var confs = {{ confs|tojson }};
+    if(Object.keys(timings).length) renderTimingBar('timing-chart', timings, true);
+    if(Object.keys(confs).length) renderConfidenceBars('confidence-chart', confs);
+  })();
+</script>
+{% endif %}

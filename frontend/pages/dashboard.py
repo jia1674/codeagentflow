@@ -11,7 +11,7 @@ import streamlit as st
 from frontend.components.charts import role_short, trust_ring
 from frontend.components.shared.empty_state import render as empty_state
 from frontend.components.shared.page_hero import render as page_hero
-from frontend.components.shared.stat_card import render as stat_card
+import frontend.components.shared.stat_card as stat_card
 from frontend.utils.api import api_call
 
 

@@ -2,6 +2,32 @@
 
 All notable changes to CodeAgentFlow.
 
+## [0.3.0] — 2026-08-11
+
+### 前端迁移：Streamlit → FastAPI + HTMX + Alpine.js + Tailwind CSS
+
+- **移除 Streamlit 依赖**：前端从独立 Streamlit 进程 (:8501) 迁移到 FastAPI 同进程 Jinja2 模板渲染
+- **HTMX 2.0**：属性驱动 AJAX 交互 (`hx-get`/`hx-post`/`hx-trigger`/`hx-target`/`hx-swap`)，无需手写 JavaScript
+- **Alpine.js 3.x**：轻量响应式状态管理 (`x-data`/`x-show`/`x-model`/`@click`)，替代 `st.session_state`
+- **Tailwind CSS 3.x**：原子化 CSS，替代 `style.py` 中的自定义 CSS hack
+- **SSE 直连**：`/api/agent/stream/{task_id}` SSE 端点新增标准 `event:` 字段，HTMX SSE extension 直接消费，不再需要 sessionStorage 桥接层
+- **ASGITransport**：前端路由通过 `httpx.ASGITransport` 进程内直调 API 端点，零 TCP 开销
+- **5 个页面 + 14 个组件**：dashboard、task_create、task_monitor、delivery_view、trust 全部用 Jinja2 模板重写
+- **暗色模式**：localStorage 持久化 + 同步脚本消除 FOUC
+- **旧前端归档**：`frontend/` 目录保留，Streamlit 代码可独立运行
+
+### 后端改进
+
+- SSE 端点现在发送标准 `event:` 字段（`node_completed`/`snapshot`），兼容 HTMX SSE extension
+- 新增 `BACKEND_URL` 环境变量支持（默认 `http://127.0.0.1:8000`）
+
+### 新增文件
+
+- `app/frontend_routes.py` — 前端页面 + HTMX fragment 路由（~380 行）
+- `templates/` — 19 个 Jinja2 模板文件
+- `static/css/app.css` — DAG 动画、骨架屏、自定义样式
+- `static/js/charts.js` — Plotly 图表辅助函数
+
 ## [0.2.2] — 2026-07-02
 
 ### 人工修正精准路由
@@ -25,9 +51,13 @@ All notable changes to CodeAgentFlow.
 - **状态透出**：`GET /api/agent/state/{task_id}` 和 resume 返回体新增 `delivery_self_check`
 - **依赖提取修正**：本地包导入（如 `app.*`）不再被误判为 PyPI 依赖
 - **冷启动恢复**：EpisodeStore 持久化并恢复 `delivery_self_check`
+- **交付 manifest**：ZIP 根目录新增 `manifest.json`，记录版本、文件清单、依赖、测试文件、质量分、自检状态和 Agent 置信度
+- **ZIP 后二次验证**：打包后解压校验目录结构、`compileall` 和 `pytest --collect-only`，报告写入 `reports/post_package_verification.md`
+- **质量门模式**：新增 `DELIVERY_QUALITY_MODE=warn|block`，生产可在交付自检或 ZIP 后验证失败时阻断交付
+- **前端交付预览**：交付物页展示质量分、交付文件数、自检状态、ZIP 后验证状态、文件树和问题摘要
 
 ### 结构优化
-- **交付模块拆分**：新增 `app/delivery/`，集中放置交付格式化、AST 提取、运行清单生成、质量门和交付前自检
+- **交付模块拆分**：新增 `app/delivery/`，集中放置交付格式化、AST 提取、运行清单生成、manifest、质量门和交付前/ZIP后验证
 - **编排职责收敛**：`app/orchestration/graph.py` 移除交付私有辅助函数，`doc_package` 节点改为调用独立 delivery 模块
 - **测试入口对齐**：交付相关单元测试直接覆盖 `app.delivery.*` 公共函数，减少对 `AgentOrchestrator` 私有方法的耦合
 

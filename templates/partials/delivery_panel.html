@@ -1,0 +1,289 @@
+{# delivery_panel.html — Full delivery/artifact view panel (HTMX fragment) #}
+{% import "partials/status_banner.html" as banner %}
+{% import "partials/error_banner.html" as err %}
+{% import "partials/stat_cards.html" as stat %}
+
+{% set s = state or {} %}
+{% set tid = task_id or s.get('task_id','') %}
+{% set completed = s.get('completed', False) %}
+{% set correction_active = s.get('correction_active', False) %}
+{% set error_msg = s.get('error') %}
+{% set error_info = s.get('error_info') %}
+{% set manifest = s.get('package_manifest', {}) or {} %}
+{% set delivery_check = s.get('delivery_self_check', {}) or {} %}
+{% set verification = s.get('package_verification', {}) or {} %}
+{% set zip_path = s.get('package_zip_path') %}
+{% set version = s.get('package_version', 1) %}
+
+{# ── Status ── #}
+{% if error_msg or error_info %}
+  {{ banner.render('error', tid) }}
+  {{ err.render({'code': error_info.get('code','') if error_info else '', 'message': error_msg or (error_info.get('message','') if error_info else ''),
+                  'hint': error_info.get('hint','') if error_info else '', 'stage': error_info.get('stage','') if error_info else ''}) }}
+{% elif correction_active %}
+  {{ banner.render('hitl', tid) }}
+{% elif completed %}
+  {{ banner.render('completed', tid) }}
+  {% if zip_path %}
+  <div class="mb-5 p-4 bg-emerald-50 dark:bg-emerald-900/10 border border-emerald-200 dark:border-emerald-800 rounded-lg flex items-center justify-between">
+    <span class="text-sm text-emerald-700 dark:text-emerald-300">📦 交付包就绪 (v{{ version }})</span>
+    <a href="/api/agent/download/{{ tid }}?version={{ version }}"
+       class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium rounded-lg
+              transition-all hover:-translate-y-0.5">
+      ⬇️ 下载 ZIP
+    </a>
+  </div>
+  {% endif %}
+{% else %}
+  {{ banner.render('running', tid) }}
+{% endif %}
+
+{# ── Delivery KPI cards ── #}
+{% set check_status = delivery_check.get('status','') %}
+{% set check_color = '#10b981' if check_status == 'passed' else '#f59e0b' if check_status == 'warning' else '#ef4444' %}
+{% set verify_ok = verification.get('ok', false) %}
+{% set file_counts = manifest.get('file_counts', {}) or {} %}
+{% set total_files = file_counts.values()|sum %}
+{{ stat.render_row([
+  (manifest.get('quality_score','-')|string, "质量评分", "#6366f1"),
+  (total_files|string, "文件总数", "#3b82f6"),
+  (check_status|title, "自检状态", check_color),
+  ('✅ 通过' if verify_ok else '⚠️ 待验证', "ZIP 校验", "#10b981" if verify_ok else "#f59e0b"),
+]) }}
+
+{# ── File counts breakdown ── #}
+{% if file_counts %}
+<div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-4 mb-6">
+  {% for cat, count in file_counts.items() %}
+  <div class="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-3 text-center">
+    <div class="text-xl font-bold text-primary-600 dark:text-primary-400">{{ count }}</div>
+    <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">{{ cat }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{# ── 7 Tabs (Alpine) ── #}
+<div x-data="{ tab: 'planning' }" class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700">
+  <nav class="flex flex-wrap gap-1 px-4 pt-4 border-b border-gray-100 dark:border-gray-700 overflow-x-auto">
+    {% set tabs = [
+      ('planning', '📋', '规划'), ('code', '💻', '代码'), ('test', '🧪', '测试'),
+      ('scan', '🔍', '扫描'), ('review', '👀', '评审'), ('docs', '📝', '文档'),
+      ('arbitration', '⚖️', '仲裁'),
+    ] %}
+    {% for tab_key, icon, label in tabs %}
+    <button @click="tab='{{ tab_key }}'"
+            :class="tab==='{{ tab_key }}'
+              ? 'border-primary-500 text-primary-700 dark:text-primary-300 border-b-2'
+              : 'border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'"
+            class="px-3 py-2 text-sm font-medium transition-colors border-b-2 -mb-px whitespace-nowrap">
+      {{ icon }} {{ label }}
+    </button>
+    {% endfor %}
+  </nav>
+
+  <div class="p-5">
+    {# Planning #}
+    <div x-show="tab==='planning'" x-cloak>
+      {% set plan = s.get('planning_output') %}
+      {% if plan is mapping and plan.get('tasks') %}
+        <div class="space-y-4">
+          {% for task in plan.tasks[:8] %}
+          <div class="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
+            <div class="font-semibold text-gray-800 dark:text-gray-100">{{ task.get('title','Task '+loop.index|string) }}</div>
+            <div class="text-sm text-gray-500 dark:text-gray-400 mt-1">{{ task.get('description','')[:200] }}</div>
+            {% if task.get('acceptance_criteria') %}
+            <div class="text-xs text-gray-400 mt-2">
+              ✅ 验收标准：{{ task.acceptance_criteria[:150] }}
+            </div>
+            {% endif %}
+          </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <pre class="code-block text-xs">{{ plan|tojson(indent=2) if plan else '无规划数据' }}</pre>
+      {% endif %}
+    </div>
+
+    {# Code #}
+    <div x-show="tab==='code'" x-cloak>
+      {% set code = s.get('code_dev_output') %}
+      {% if code is mapping and code.get('files') %}
+        {% for f in code.files[:10] %}
+        <details class="mb-3 border border-gray-200 dark:border-gray-700 rounded-lg" open>
+          <summary class="px-4 py-2 bg-gray-50 dark:bg-gray-700/50 cursor-pointer text-sm font-mono font-medium">
+            📄 {{ f.get('path','file_'+loop.index|string) }}
+          </summary>
+          <pre class="code-block text-xs m-3">{{ f.get('content','')[:5000] }}</pre>
+        </details>
+        {% endfor %}
+      {% else %}
+        <pre class="code-block text-xs">{{ code|tojson(indent=2) if code else '无代码产出' }}</pre>
+      {% endif %}
+    </div>
+
+    {# Test #}
+    <div x-show="tab==='test'" x-cloak>
+      {% set test_output = s.get('unit_test_output') %}
+      {% set test_results = s.get('test_results', {}) or {} %}
+      {% if test_results %}
+      <div class="grid grid-cols-4 gap-3 mb-4">
+        {% for key, color in [('passed','emerald'),('failed','red'),('errors','amber'),('total','blue')] %}
+        <div class="text-center p-3 bg-{{ color }}-50 dark:bg-{{ color }}-900/10 rounded-lg border border-{{ color }}-200 dark:border-{{ color }}-800">
+          <div class="text-2xl font-bold text-{{ color }}-600 dark:text-{{ color }}-400">{{ test_results.get(key,0) }}</div>
+          <div class="text-xs text-gray-500">{{ {'passed':'通过','failed':'失败','errors':'错误','total':'总计'}[key] }}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if test_results.get('failures') %}
+      {% for f in test_results.failures[:5] %}
+      <details class="mb-2 border border-red-200 dark:border-red-800 rounded-lg">
+        <summary class="px-3 py-2 text-sm text-red-600 cursor-pointer">❌ {{ f.get('name','') }}</summary>
+        <pre class="text-xs text-red-500 p-3 bg-red-50 dark:bg-red-900/10">{{ f.get('detail','') }}</pre>
+      </details>
+      {% endfor %}
+      {% endif %}
+      {% if test_output %}
+      <pre class="code-block text-xs mt-3">{{ test_output|tojson(indent=2) if test_output is mapping else test_output[:3000] }}</pre>
+      {% endif %}
+    </div>
+
+    {# Scan #}
+    <div x-show="tab==='scan'" x-cloak>
+      {% set scan = s.get('static_scan_output') %}
+      {% if scan is mapping and scan.get('issues') %}
+        <div class="text-sm text-gray-500 mb-3">共 {{ scan.issues|length }} 个问题</div>
+        {% for issue in scan.issues[:15] %}
+        <div class="border-l-4 {% if issue.get('severity','') == 'high' %}border-red-500{% elif issue.get('severity','') == 'medium' %}border-amber-500{% else %}border-blue-500{% endif %}
+                    bg-gray-50 dark:bg-gray-700/30 rounded-r-lg p-3 mb-2">
+          <span class="inline-flex px-2 py-0.5 text-xs rounded-full
+                       {% if issue.get('severity') == 'high' %}bg-red-100 text-red-700{% elif issue.get('severity') == 'medium' %}bg-amber-100 text-amber-700{% else %}bg-blue-100 text-blue-700{% endif %}">
+            {{ issue.get('severity','low') }}
+          </span>
+          <span class="text-sm ml-2">{{ issue.get('description','')[:200] }}</span>
+          {% if issue.get('file') %}
+          <code class="text-xs text-gray-400 ml-2">{{ issue.file }}</code>
+          {% endif %}
+        </div>
+        {% endfor %}
+      {% elif scan is mapping and (not scan.get('issues') or scan.issues|length == 0) %}
+        <div class="text-emerald-600 flex items-center gap-2"><span>✅</span> 未发现问题</div>
+      {% else %}
+        <pre class="code-block text-xs">{{ scan|tojson(indent=2) if scan else '无扫描结果' }}</pre>
+      {% endif %}
+    </div>
+
+    {# Review #}
+    <div x-show="tab==='review'" x-cloak>
+      {% set review = s.get('code_review_output') %}
+      {% if review is mapping %}
+        {% if review.get('overall_score') %}
+        <div class="text-2xl font-bold text-primary-600 mb-4">评分：{{ review.overall_score }}</div>
+        {% endif %}
+        {% for item in review.get('must_fix',[]) %}
+        <div class="border-l-4 border-red-500 rounded-r-lg p-3 bg-red-50 dark:bg-red-900/10 mb-2">
+          <span class="text-sm font-semibold text-red-700 dark:text-red-300">🔴 必须修复</span>
+          <div class="text-sm text-red-600 dark:text-red-400 mt-1">{{ item[:200] }}</div>
+        </div>
+        {% endfor %}
+        {% for item in review.get('suggestions',[]) %}
+        <div class="border-l-4 border-blue-500 rounded-r-lg p-3 bg-blue-50 dark:bg-blue-900/10 mb-2">
+          <span class="text-sm font-semibold text-blue-700 dark:text-blue-300">💡 建议</span>
+          <div class="text-sm text-blue-600 dark:text-blue-400 mt-1">{{ item[:200] }}</div>
+        </div>
+        {% endfor %}
+        {% if not review.get('must_fix') and not review.get('suggestions') %}
+        <pre class="code-block text-xs">{{ review|tojson(indent=2) }}</pre>
+        {% endif %}
+      {% else %}
+        <pre class="code-block text-xs">{{ review|tojson(indent=2) if review else '无评审结果' }}</pre>
+      {% endif %}
+    </div>
+
+    {# Docs #}
+    <div x-show="tab==='docs'" x-cloak>
+      {% set doc = s.get('doc_gen_output') %}
+      {% if doc is mapping %}
+        {% set sections = doc.get('sections', {}) or {} %}
+        {% if sections %}
+          {% for title, content in sections.items() %}
+          <details class="mb-3 border border-gray-200 dark:border-gray-700 rounded-lg" open>
+            <summary class="px-4 py-2 bg-gray-50 dark:bg-gray-700/50 cursor-pointer text-sm font-medium">
+              {{ {'api':'📡 API 文档','readme':'📖 README','architecture':'🏗️ 架构说明'}.get(title, '📄 '+title) }}
+            </summary>
+            <div class="p-4 prose prose-sm dark:prose-invert max-w-none text-sm">{{ content|safe }}</div>
+          </details>
+          {% endfor %}
+        {% else %}
+          <pre class="code-block text-xs">{{ doc.get('raw','')[:5000] or doc|tojson(indent=2) }}</pre>
+        {% endif %}
+      {% else %}
+        <pre class="code-block text-xs">{{ doc|tojson(indent=2) if doc else '无文档产出' }}</pre>
+      {% endif %}
+    </div>
+
+    {# Arbitration #}
+    <div x-show="tab==='arbitration'" x-cloak>
+      {% set report = s.get('arbitration_report') %}
+      {% if report is mapping %}
+        {% if report.get('level') %}
+        <div class="grid grid-cols-3 gap-3 mb-4">
+          <div class="text-center p-3 bg-gray-50 dark:bg-gray-700/30 rounded-lg">
+            <div class="text-lg font-bold">{{ report.get('level','-') }}</div>
+            <div class="text-xs text-gray-500">严重等级</div>
+          </div>
+          <div class="text-center p-3 bg-gray-50 dark:bg-gray-700/30 rounded-lg">
+            <div class="text-lg font-bold">{{ report.get('total_severity',0) }}</div>
+            <div class="text-xs text-gray-500">总严重度</div>
+          </div>
+          <div class="text-center p-3 bg-gray-50 dark:bg-gray-700/30 rounded-lg">
+            <div class="text-lg font-bold">{{ report.get('next_action','-') }}</div>
+            <div class="text-xs text-gray-500">建议动作</div>
+          </div>
+        </div>
+        {% endif %}
+        {% for c in report.get('conflicts',[]) %}
+        <div class="border border-amber-200 dark:border-amber-800 rounded-lg p-3 mb-2 bg-amber-50 dark:bg-amber-900/10">
+          <span class="inline-flex px-2 py-0.5 text-xs rounded-full
+                       {% if c.get('type') == 'must_fix' %}bg-red-100 text-red-700{% else %}bg-amber-100 text-amber-700{% endif %}">
+            {{ c.get('type','unknown') }}
+          </span>
+          <span class="text-sm ml-2">{{ c.get('description','')[:200] }}</span>
+        </div>
+        {% endfor %}
+        {% if not report.get('conflicts') %}
+        <div class="text-emerald-600 flex items-center gap-2"><span>✅</span> 无冲突</div>
+        {% endif %}
+      {% else %}
+        <pre class="code-block text-xs">{{ report|tojson(indent=2) if report else '无仲裁数据' }}</pre>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+{# ── Trust snapshot table ── #}
+{% set report = s.get('arbitration_report') %}
+{% if report and report.get('agent_trust_snapshot') %}
+<div class="mt-6 bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-5">
+  <div class="text-lg font-semibold mb-4 text-gray-800 dark:text-gray-100">📊 Trust Snapshot</div>
+  <table class="w-full text-sm">
+    <thead>
+      <tr class="border-b text-left text-xs text-gray-500 uppercase">
+        <th class="pb-2 pr-3">Agent</th>
+        <th class="pb-2 pr-3">成功率</th>
+        <th class="pb-2">衰减因子</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for role, ts in report.agent_trust_snapshot.items() %}
+      <tr class="border-b border-gray-50 dark:border-gray-700/50">
+        <td class="py-2 pr-3">{{ role[:24] }}</td>
+        <td class="py-2 pr-3">{{ '%.0f'|format(ts.get('success_rate',0)*100) }}%</td>
+        <td class="py-2">{{ '%.2f'|format(ts.get('decay',1.0)) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

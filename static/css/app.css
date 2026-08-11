@@ -1,0 +1,128 @@
+/* ── Custom styles that Tailwind CDN cannot cover ── */
+
+/* DAG pipeline node connection lines */
+.dag-line-h {
+  position: absolute;
+  top: 50%;
+  height: 2px;
+  background: #cbd5e1;
+}
+.dark .dag-line-h {
+  background: #475569;
+}
+
+/* DAG fork/merge connectors */
+.dag-fork {
+  position: relative;
+}
+.dag-fork::before,
+.dag-fork::after {
+  content: '';
+  position: absolute;
+  background: #cbd5e1;
+}
+.dark .dag-fork::before,
+.dark .dag-fork::after {
+  background: #475569;
+}
+
+/* Pulse animation for running pipeline node */
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.5); }
+  70% { box-shadow: 0 0 0 10px rgba(99, 102, 241, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0); }
+}
+.dag-active-pulse {
+  animation: pulse-ring 2s ease-in-out infinite;
+}
+
+/* Fade-in-up animation */
+@keyframes fade-in-up {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-in {
+  animation: fade-in-up 0.35s ease-out;
+}
+
+/* Fade in only (no move) */
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-fade-in-static {
+  animation: fade-in 0.3s ease-out;
+}
+
+/* Skeleton loading shimmer */
+@keyframes shimmer {
+  0% { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+.skeleton {
+  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background-size: 800px 100%;
+  animation: shimmer 1.5s ease-in-out infinite;
+  border-radius: 6px;
+}
+.dark .skeleton {
+  background: linear-gradient(90deg, #334155 25%, #475569 50%, #334155 75%);
+  background-size: 800px 100%;
+}
+
+/* x-cloak for Alpine.js */
+[x-cloak] { display: none !important; }
+
+/* Custom scrollbar */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+.dark ::-webkit-scrollbar-thumb {
+  background: #475569;
+}
+
+/* Code block styling */
+pre.code-block {
+  background: #1e293b;
+  color: #e2e8f0;
+  padding: 16px;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.dark pre.code-block {
+  background: #0f172a;
+}
+
+/* Status dot */
+.status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.status-dot.connected { background: #10b981; }
+.status-dot.disconnected { background: #ef4444; }
+.status-dot.connecting { background: #f59e0b; animation: pulse-ring 1.5s infinite; }
+
+/* Trust card hover lift */
+.trust-card {
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+.trust-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

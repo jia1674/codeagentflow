@@ -1,0 +1,15 @@
+{# _dag_fragment.html — DAG-only fragment for SSE-triggered updates #}
+{% import "partials/dag.html" as dag %}
+{% set s = state or {} %}
+{{ dag.render(s.get('current_stage',''), s.get('node_timings',{}), s.get('correction_active',False)) }}
+{% if s.get('node_timings') %}
+<script>
+  (function(){
+    if(typeof Plotly === 'undefined') return;
+    var timings = {{ s.node_timings|tojson }};
+    var confs = {{ s.get('agent_confidences',{})|tojson }};
+    if(Object.keys(timings).length) renderTimingBar('timing-chart', timings);
+    if(Object.keys(confs).length) renderConfidenceBars('confidence-chart', confs);
+  })();
+</script>
+{% endif %}

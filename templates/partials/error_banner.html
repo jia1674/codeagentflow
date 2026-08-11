@@ -1,0 +1,35 @@
+{# error_banner component — structured error card #}
+{% macro render(error_info) %}
+{% if error_info %}
+<div class="bg-red-50 dark:bg-red-900/10 border-l-4 border-red-500 rounded-r-lg p-4 mb-5 animate-fade-in">
+  <div class="flex items-start gap-3">
+    <span class="text-xl">⚠️</span>
+    <div class="flex-1 min-w-0">
+      <div class="flex items-center gap-2 flex-wrap">
+        <span class="font-semibold text-red-700 dark:text-red-300">执行错误</span>
+        {% if error_info.get('code') %}
+        <span class="inline-flex px-2 py-0.5 text-xs font-mono rounded-full
+                     bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-300">
+          {{ error_info.code }}
+        </span>
+        {% endif %}
+      </div>
+      <div class="text-sm text-red-600 dark:text-red-400 mt-1 break-all">
+        {{ error_info.get('message', '')[:500] }}
+      </div>
+      {% if error_info.get('hint') %}
+      <div class="text-sm text-red-500 dark:text-red-400 mt-2 flex items-start gap-1">
+        <span>💡</span>
+        <span>{{ error_info.hint }}</span>
+      </div>
+      {% endif %}
+      {% if error_info.get('stage') %}
+      <div class="text-xs text-red-400 dark:text-red-500 mt-2">
+        阶段：{{ error_info.stage }}
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endmacro %}

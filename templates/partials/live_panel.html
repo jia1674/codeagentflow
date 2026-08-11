@@ -1,0 +1,114 @@
+{# live_panel.html — Initial live monitoring panel returned after task submission #}
+{% import "partials/dag.html" as dag %}
+{% import "partials/stat_cards.html" as stat %}
+
+{% set s = state or {} %}
+{% set tid = task_id or s.get('task_id','') %}
+{% set completed = s.get('completed', False) %}
+{% set correction_active = s.get('correction_active', False) %}
+{% set clarification_active = s.get('clarification_active', False) %}
+{% set error_msg = s.get('error') %}
+{% set current_stage = s.get('current_stage','') %}
+{% set timings = s.get('node_timings', {}) %}
+{% set tokens = s.get('token_usage', {}) %}
+{% set total_tokens = (tokens.get('input',0) or 0) + (tokens.get('output',0) or 0) %}
+{% set fix_count = s.get('fix_count', 0) %}
+
+<div id="live-area" class="animate-fade-in">
+
+  {# SSE connection for live updates #}
+  <div hx-ext="sse" sse-connect="/api/agent/stream/{{ tid }}">
+
+    {# Running indicator + status info #}
+    <div class="flex items-center gap-3 mb-5 p-3 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
+      <span class="status-dot connected"></span>
+      <span class="text-sm font-medium text-blue-700 dark:text-blue-300">
+        🔄 流水线运行中
+      </span>
+      <span class="text-sm text-blue-600 dark:text-blue-400" id="current-stage-text">
+        {{ current_stage }}
+      </span>
+      <span class="text-xs text-gray-500 ml-auto" id="fix-count-display">
+        修正: {{ fix_count }}/5
+      </span>
+    </div>
+
+    {# DAG — updated on each node_completed SSE event #}
+    <div id="dag-region"
+         hx-get="/tasks/{{ tid }}/dag-fragment"
+         hx-trigger="sse:node_completed"
+         hx-swap="innerHTML">
+      {{ dag.render(current_stage, timings, correction_active) }}
+    </div>
+
+    {# Timing + confidence charts #}
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+      <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-4">
+        <div class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-2">⏱️ 节点耗时</div>
+        <div id="timing-chart" style="min-height:220px"></div>
+      </div>
+      <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-4">
+        <div class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-2">🎯 Agent 置信度</div>
+        <div id="confidence-chart" style="min-height:220px"></div>
+      </div>
+    </div>
+
+    {# Stat cards — updated on SSE event #}
+    <div id="stats-region"
+         hx-get="/tasks/{{ tid }}/stats-fragment"
+         hx-trigger="sse:node_completed"
+         hx-swap="innerHTML">
+      {{ stat.render_row([
+        (current_stage or '-', "当前阶段", "#6366f1"),
+        (fix_count|string, "修正次数", "#f59e0b" if fix_count > 0 else "#10b981"),
+        (total_tokens|string, "Token 消耗", "#3b82f6"),
+        (s.get('agent_confidences',{})|length|string, "Agent 数", "#3b82f6"),
+      ]) }}
+    </div>
+
+    {# HITL panel — updated on SSE event #}
+    <div id="hitl-region"
+         hx-get="/tasks/{{ tid }}/hitl-fragment"
+         hx-trigger="sse:node_completed"
+         hx-swap="innerHTML">
+      {% include "partials/_hitl_fragment.html" %}
+    </div>
+  </div>
+
+  {# Completed state (hidden initially) #}
+  {% if completed %}
+  <div hx-swap-oob="true" id="live-complete-banner">
+    <div class="bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800 rounded-xl p-5 mb-6 animate-fade-in">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <span class="text-xl">✅</span>
+          <span class="font-semibold text-emerald-700 dark:text-emerald-300">流水线执行完成</span>
+        </div>
+        {% if s.get('package_zip_path') %}
+        <a href="/api/agent/download/{{ tid }}?version={{ s.get('package_version',1) }}"
+           class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium rounded-lg
+                  transition-all hover:-translate-y-0.5">
+          ⬇️ 下载交付物 ZIP
+        </a>
+        {% endif %}
+      </div>
+      <div class="text-sm text-emerald-600 dark:text-emerald-400 mt-2">
+        共执行 {{ timings|length }} 个阶段，消耗 {{ total_tokens }} tokens
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  {# Render charts if data present #}
+  {% if timings %}
+  <script>
+    (function(){
+      if(typeof Plotly === 'undefined') return;
+      var timings = {{ timings|tojson }};
+      var confs = {{ s.get('agent_confidences',{})|tojson }};
+      if(Object.keys(timings).length) renderTimingBar('timing-chart', timings);
+      if(Object.keys(confs).length) renderConfidenceBars('confidence-chart', confs);
+    })();
+  </script>
+  {% endif %}
+</div>

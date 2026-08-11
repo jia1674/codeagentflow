@@ -1,0 +1,25 @@
+{# trust_ring component — pure CSS/SVG donut, replaces Plotly trust_ring() #}
+{% macro render(rate, size=100, color="#6366f1", label="") %}
+{% set pct = (rate * 100)|round(0,'floor')|int %}
+{% set circumference = 3.14159 * 31.8 %}
+{% set dash = (rate * circumference)|round(1) %}
+<div class="relative inline-flex flex-col items-center" style="width:{{size}}px">
+  <svg viewBox="0 0 36 36" class="w-full -rotate-90">
+    <circle cx="18" cy="18" r="15.9" fill="none"
+            stroke="currentColor" stroke-width="2.5"
+            class="text-gray-200 dark:text-gray-700" />
+    <circle cx="18" cy="18" r="15.9" fill="none"
+            stroke="{{ color }}" stroke-width="2.5"
+            stroke-dasharray="{{ dash }}, 100"
+            stroke-linecap="round" />
+  </svg>
+  <span class="absolute inset-0 flex items-center justify-center
+               text-sm font-bold text-gray-700 dark:text-gray-200"
+        style="font-size:{{ (size*0.22)|int }}px">
+    {{ pct }}%
+  </span>
+  {% if label %}
+  <span class="text-xs text-gray-500 dark:text-gray-400 mt-1 text-center">{{ label }}</span>
+  {% endif %}
+</div>
+{% endmacro %}

@@ -1,0 +1,129 @@
+{# _hitl_fragment.html — HITL/clarify panel fragment, empty if not active #}
+{% set s = state or {} %}
+{% set tid = task_id or s.get('task_id','') %}
+
+{% if s.get('clarification_active') %}
+{# ── Clarification Panel ── #}
+<div class="bg-purple-50 dark:bg-purple-900/10 border border-purple-200 dark:border-purple-800 rounded-xl p-5 mb-6 animate-fade-in"
+     id="hitl-panel">
+  <div class="text-lg font-semibold text-purple-700 dark:text-purple-300 mb-3">❓ 需求澄清</div>
+  {% set questions = s.get('clarification_questions', []) %}
+  {% if questions %}
+  <ul class="list-disc list-inside text-sm text-purple-600 dark:text-purple-400 mb-4 space-y-1">
+    {% for q in questions %}
+    <li>{{ q }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <form hx-post="/api/agent/clarify/{{ tid }}"
+        hx-target="#live-area" hx-swap="innerHTML"
+        class="space-y-3">
+    <textarea name="answers" rows="3" placeholder="输入你的回答..."
+              class="w-full px-3 py-2 border border-purple-300 dark:border-purple-700 rounded-lg
+                     bg-white dark:bg-gray-700 text-sm
+                     focus:ring-2 focus:ring-purple-500 outline-none"></textarea>
+    <div class="flex gap-2">
+      <button type="submit" class="px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white text-sm
+                                   rounded-lg transition-all hover:-translate-y-0.5">
+        📤 提交答案
+      </button>
+      <button type="submit" name="confirmed" value="true"
+              class="px-4 py-2 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600
+                     text-gray-700 dark:text-gray-300 text-sm rounded-lg transition-all">
+        ⏭️ 跳过，使用默认值
+      </button>
+    </div>
+  </form>
+</div>
+
+{% elif s.get('correction_active') %}
+{# ── HITL Correction Panel ── #}
+<div class="bg-amber-50 dark:bg-amber-900/10 border border-amber-200 dark:border-amber-800 rounded-xl p-5 mb-6 animate-fade-in"
+     id="hitl-panel">
+  {% set report = s.get('arbitration_report', {}) or {} %}
+  <div class="text-lg font-semibold text-amber-700 dark:text-amber-300 mb-3">🛑 人工介入 — 修正确认</div>
+
+  {# Severity info #}
+  <div class="grid grid-cols-3 gap-3 mb-4">
+    <div class="text-center p-3 bg-white dark:bg-gray-800 rounded-lg">
+      <div class="text-lg font-bold text-amber-700 dark:text-amber-300">{{ report.get('level','-') }}</div>
+      <div class="text-xs text-gray-500">严重等级</div>
+    </div>
+    <div class="text-center p-3 bg-white dark:bg-gray-800 rounded-lg">
+      <div class="text-lg font-bold text-amber-700 dark:text-amber-300">{{ report.get('total_severity',0) }}</div>
+      <div class="text-xs text-gray-500">总严重度</div>
+    </div>
+    <div class="text-center p-3 bg-white dark:bg-gray-800 rounded-lg">
+      <div class="text-sm font-bold text-amber-700 dark:text-amber-300">{{ report.get('next_action','-') }}</div>
+      <div class="text-xs text-gray-500">建议动作</div>
+    </div>
+  </div>
+
+  {# Suggested fix #}
+  {% if report.get('suggested_fix') %}
+  <div class="p-3 bg-white dark:bg-gray-800 rounded-lg mb-4 border border-amber-200 dark:border-amber-700">
+    <div class="text-xs text-gray-500 mb-1">💡 建议修复方案</div>
+    <div class="text-sm text-gray-700 dark:text-gray-300">{{ report.suggested_fix[:500] }}</div>
+  </div>
+  {% endif %}
+
+  {# Conflicts list #}
+  {% set conflicts = report.get('conflicts', []) %}
+  {% if conflicts %}
+  <div class="text-sm font-medium text-amber-700 dark:text-amber-300 mb-2">冲突列表 ({{ conflicts|length }})</div>
+  <div class="space-y-2 mb-4 max-h-60 overflow-y-auto">
+    {% for c in conflicts[:10] %}
+    <div class="border border-amber-200 dark:border-amber-700 rounded-lg p-2 text-sm bg-white dark:bg-gray-800">
+      <span class="inline-flex px-2 py-0.5 text-xs rounded-full
+                   {% if c.get('type') == 'must_fix' %}bg-red-100 text-red-700{% else %}bg-amber-100 text-amber-700{% endif %}">
+        {{ c.get('type','unknown') }}
+      </span>
+      <span class="ml-2 text-gray-600 dark:text-gray-400">{{ c.get('description','')[:200] }}</span>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {# Correction form #}
+  <form hx-post="/api/agent/resume/{{ tid }}"
+        hx-target="#live-area" hx-swap="innerHTML"
+        class="space-y-3">
+    <div class="grid grid-cols-2 gap-3">
+      <select name="fix_type"
+              class="px-3 py-2 border border-amber-300 dark:border-amber-700 rounded-lg
+                     bg-white dark:bg-gray-700 text-sm outline-none">
+        <option value="general">📋 通用修正</option>
+        <option value="security">🔒 安全漏洞</option>
+        <option value="coverage">🧪 测试覆盖</option>
+        <option value="logic">🧠 逻辑错误</option>
+        <option value="style">🎨 代码风格</option>
+        <option value="performance">⚡ 性能优化</option>
+      </select>
+      <select name="fix_scope"
+              class="px-3 py-2 border border-amber-300 dark:border-amber-700 rounded-lg
+                     bg-white dark:bg-gray-700 text-sm outline-none">
+        <option value="full">🔄 全量重跑</option>
+        <option value="test_only">🧪 仅重新测试</option>
+        <option value="doc_only">📝 仅更新文档</option>
+        <option value="config">⚙️ 仅配置变更</option>
+      </select>
+    </div>
+    <textarea name="correction_input" rows="4"
+              class="w-full px-3 py-2 border border-amber-300 dark:border-amber-700 rounded-lg
+                     bg-white dark:bg-gray-700 text-sm
+                     focus:ring-2 focus:ring-amber-500 outline-none"
+              placeholder="输入修正指令...">{{ report.get('suggested_fix','')[:300] }}</textarea>
+    <div class="flex gap-2">
+      <button type="submit" class="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-sm
+                                   rounded-lg transition-all hover:-translate-y-0.5">
+        🔧 提交修正并重新测试
+      </button>
+      <button type="submit" name="confirmed" value="true"
+              class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm
+                     rounded-lg transition-all hover:-translate-y-0.5">
+        ✅ 确认通过，生成交付物
+      </button>
+    </div>
+  </form>
+</div>
+{% endif %}

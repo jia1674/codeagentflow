@@ -1,0 +1,11 @@
+{# empty_state component — centered placeholder #}
+{% macro render(icon, title, detail="", animate=False) %}
+<div class="flex flex-col items-center justify-center py-16 text-gray-400 dark:text-gray-500
+            {% if animate %}animate-fade-in{% endif %}">
+  <div class="text-5xl mb-4">{{ icon }}</div>
+  <div class="text-lg font-semibold text-gray-500 dark:text-gray-400 mb-1">{{ title }}</div>
+  {% if detail %}
+  <div class="text-sm text-gray-400 dark:text-gray-500">{{ detail }}</div>
+  {% endif %}
+</div>
+{% endmacro %}

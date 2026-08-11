@@ -1,0 +1,24 @@
+{# status_banner component — colored status banner #}
+{% macro render(status, task_id="", extra="") %}
+{% set config = {
+  'running':   ('border-blue-500', 'bg-blue-50 dark:bg-blue-900/20', 'text-blue-700 dark:text-blue-300', '🔄', '运行中'),
+  'completed': ('border-emerald-500', 'bg-emerald-50 dark:bg-emerald-900/20', 'text-emerald-700 dark:text-emerald-300', '✅', '已完成'),
+  'error':     ('border-red-500', 'bg-red-50 dark:bg-red-900/20', 'text-red-700 dark:text-red-300', '❌', '错误'),
+  'hitl':      ('border-amber-500', 'bg-amber-50 dark:bg-amber-900/20', 'text-amber-700 dark:text-amber-300', '🛑', '需人工介入'),
+  'clarify':   ('border-purple-500', 'bg-purple-50 dark:bg-purple-900/20', 'text-purple-700 dark:text-purple-300', '❓', '需求澄清'),
+  'paused':    ('border-gray-500', 'bg-gray-50 dark:bg-gray-800', 'text-gray-700 dark:text-gray-300', '⏸️', '已暂停'),
+} %}
+{% set c = config.get(status, config['running']) %}
+<div class="border-l-4 {{ c[0] }} {{ c[1] }} rounded-r-lg p-4 mb-5 animate-fade-in">
+  <div class="flex items-center gap-2">
+    <span class="text-lg">{{ c[3] }}</span>
+    <span class="font-semibold {{ c[2] }}">{{ c[4] }}</span>
+    {% if task_id %}
+    <code class="text-xs bg-white/50 dark:bg-gray-700/50 px-2 py-0.5 rounded ml-2">{{ task_id[:16] }}...</code>
+    {% endif %}
+    {% if extra %}
+    <span class="text-sm text-gray-500 dark:text-gray-400 ml-auto">{{ extra }}</span>
+    {% endif %}
+  </div>
+</div>
+{% endmacro %}

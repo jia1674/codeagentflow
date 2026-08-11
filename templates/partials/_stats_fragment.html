@@ -1,0 +1,11 @@
+{# _stats_fragment.html — Stats-only fragment for SSE-triggered updates #}
+{% import "partials/stat_cards.html" as stat %}
+{% set s = state or {} %}
+{% set tokens = s.get('token_usage', {}) %}
+{% set total_tokens = (tokens.get('input',0) or 0) + (tokens.get('output',0) or 0) %}
+{{ stat.render_row([
+  (s.get('current_stage','-'), "当前阶段", "#6366f1"),
+  (s.get('fix_count',0)|string, "修正次数", "#f59e0b" if s.get('fix_count',0) > 0 else "#10b981"),
+  (total_tokens|string, "Token 消耗", "#3b82f6"),
+  (s.get('agent_confidences',{})|length|string, "Agent 数", "#3b82f6"),
+]) }}

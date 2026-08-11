@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.api.router import api_router
 from app.core.config import get_settings
@@ -14,6 +15,7 @@ from app.core.middleware import (
     SecurityHeadersMiddleware,
     TraceIDMiddleware,
 )
+from app.frontend_routes import close_client, init_app, router as frontend_router
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ async def lifespan(app: FastAPI):
     yield
 
     # ── Shutdown ──
+    await close_client()
     await container.close_all()
     logger.info("CodeAgentFlow shut down")
 
@@ -62,6 +65,15 @@ def create_app() -> FastAPI:
     app.add_middleware(ExceptionHandlerMiddleware)
 
     app.include_router(api_router)
+
+    # ── Frontend routes (Jinja2 templates + HTMX) ──
+    init_app(app)  # wire in-process ASGITransport, avoids TCP loopback
+    app.include_router(frontend_router)
+
+    # ── Static files (CSS, JS) ──
+    static_dir = __import__('pathlib').Path(__file__).resolve().parent.parent / "static"
+    static_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     @app.get("/health")
     async def health_check():

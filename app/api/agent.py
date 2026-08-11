@@ -515,14 +515,17 @@ async def sse_stream(
             current = await orchestrator.get_or_recover_state(task_id)
             if current:
                 snapshot = state_summary(current)
-                snapshot["event"] = "snapshot"
-                yield f"data: {_json.dumps(snapshot, ensure_ascii=False)}\n\n"
+                snapshot_event = snapshot.pop("event", "snapshot")
+                yield f"event: {snapshot_event}\ndata: {_json.dumps(snapshot, ensure_ascii=False)}\n\n"
 
             t0 = time.time()
             while True:
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=30)
-                    yield f"data: {_json.dumps(event, ensure_ascii=False)}\n\n"
+                    # Emit standard SSE "event:" field so HTMX sse extension
+                    # can trigger hx-trigger="sse:node_completed" listeners.
+                    event_name = event.pop("event", "message")
+                    yield f"event: {event_name}\ndata: {_json.dumps(event, ensure_ascii=False)}\n\n"
                     if event.get("completed"):
                         break
                     if time.time() - t0 > _PIPELINE_TIMEOUT_S:

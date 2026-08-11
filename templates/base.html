@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN"
+      x-data="{ darkMode: localStorage.getItem('cf-theme-dark') === 'true' }"
+      x-init="$watch('darkMode', v => localStorage.setItem('cf-theme-dark', v))"
+      :class="{ 'dark': darkMode }">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}CodeAgentFlow{% endblock %} — 多 Agent 协同研发</title>
+
+  <!-- Prevent dark mode FOUC: set class synchronously before first paint -->
+  <script>
+    if (localStorage.getItem('cf-theme-dark') === 'true')
+      document.documentElement.classList.add('dark');
+  </script>
+
+  <!-- Tailwind CSS via CDN (config must precede the script) -->
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            primary: { 50:'#eef2ff',100:'#e0e7ff',200:'#c7d2fe',300:'#a5b4fc',
+                       400:'#818cf8',500:'#6366f1',600:'#4f46e5',700:'#4338ca',
+                       800:'#3730a3',900:'#312e81' }
+          }
+        }
+      }
+    }
+  </script>
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- HTMX -->
+  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <!-- HTMX SSE Extension -->
+  <script src="https://unpkg.com/htmx-ext-sse@2.0.4/sse.js"></script>
+  <!-- Alpine.js -->
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"></script>
+
+  <link rel="stylesheet" href="/static/css/app.css">
+  {% block extra_head %}{% endblock %}
+</head>
+<body class="bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100
+             transition-colors duration-300 min-h-screen">
+
+  <!-- Sidebar -->
+  {% include "partials/sidebar.html" %}
+
+  <!-- Main content -->
+  <main class="ml-60 min-h-screen p-6">
+    {% block content %}{% endblock %}
+  </main>
+
+  <!-- Page-specific scripts -->
+  {% block extra_scripts %}{% endblock %}
+</body>
+</html>

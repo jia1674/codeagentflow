@@ -1,0 +1,80 @@
+{# trust_content.html — HTMX fragment: trust dashboard data area #}
+{% import "partials/trust_ring.html" as ring %}
+
+{% set trust = trust_data or {} %}
+{% set agents = trust.items()|list %}
+
+{% if not agents %}
+<div class="text-center py-12 text-gray-400 dark:text-gray-500">
+  <div class="text-4xl mb-3">📊</div>
+  <div class="text-lg font-semibold">尚无信任数据</div>
+  <div class="text-sm">请先执行流水线任务以生成信任记录</div>
+</div>
+{% else %}
+
+{# ── Agent ring cards ── #}
+{% set sorted = agents|sort(attribute='1.recent_success_rate', reverse=true) %}
+<div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-4 mb-6">
+  {% for role, ts in sorted %}
+  {% set rate = ts.get('recent_success_rate', 0) %}
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-4 flex flex-col items-center trust-card">
+    {{ ring.render(rate, size=100, color="#6366f1" if rate >= 0.7 else "#f59e0b" if rate >= 0.5 else "#ef4444") }}
+    <div class="text-xs font-semibold text-gray-700 dark:text-gray-200 mt-2 text-center">
+      {{ role.replace('_agent','').replace('_',' ').title()[:16] }}
+    </div>
+    <div class="text-[11px] text-gray-400 mt-0.5">执行 {{ ts.get('total_executions',0) }} 次</div>
+    <div class="text-[10px] text-gray-400">衰减 {{ '%.2f'|format(ts.get('decay_factor',1.0)) }}</div>
+  </div>
+  {% endfor %}
+</div>
+
+{# ── Trust table ── #}
+<div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-200 dark:border-gray-700 p-5">
+  <div class="text-lg font-semibold mb-4 text-gray-800 dark:text-gray-100">📊 信任详情</div>
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="border-b border-gray-100 dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+          <th class="pb-2 pr-3">Agent</th>
+          <th class="pb-2 pr-3">历史成功率</th>
+          <th class="pb-2 pr-3">有效信任值</th>
+          <th class="pb-2 pr-3">执行次数</th>
+          <th class="pb-2">状态</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for role, ts in sorted %}
+        {% set rate = ts.get('recent_success_rate', 0) %}
+        {% set effective = ts.get('effective_trust', 0) %}
+        {% set total = ts.get('total_executions', 0) %}
+        <tr class="border-b border-gray-50 dark:border-gray-700/50">
+          <td class="py-3 pr-3 font-medium text-gray-700 dark:text-gray-200">{{ role.replace('_agent','').replace('_',' ').title()[:20] }}</td>
+          <td class="py-3 pr-3">
+            <span class="{% if rate >= 0.7 %}text-emerald-600{% elif rate >= 0.5 %}text-amber-600{% else %}text-red-600{% endif %} font-semibold">
+              {{ '%.0f'|format(rate*100) }}%
+            </span>
+          </td>
+          <td class="py-3 pr-3">
+            <div class="w-24 h-2 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
+              <div class="h-full rounded-full transition-all {% if effective >= 0.7 %}bg-emerald-500{% elif effective >= 0.5 %}bg-amber-500{% else %}bg-red-500{% endif %}"
+                   style="width:{{ (effective*100)|int }}%"></div>
+            </div>
+          </td>
+          <td class="py-3 pr-3 text-gray-500">{{ total }}</td>
+          <td class="py-3">
+            {% if effective >= 0.7 %}
+            <span class="text-emerald-500">🟢 健康</span>
+            {% elif effective >= 0.5 %}
+            <span class="text-amber-500">🟡 关注</span>
+            {% else %}
+            <span class="text-red-500">🔴 风险</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% endif %}
